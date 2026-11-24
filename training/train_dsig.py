@@ -60,16 +60,18 @@ def build_model(model_kwargs, **extra):
     return cls(**kw, **extra)
 
 
-def fourier_features(ref_coords, bands):
-    """(N, 6*bands) positional encoding of the fixed reference coordinates:
-    sin / cos(2^k pi u), k = 0..bands-1, of each axis rescaled to u in [0, 1]
-    over the mesh bounding box. Bands 0 is the domain scale; the finest band's
+def fourier_features(ref_coords, bands, axes=(1, 2)):
+    """(N, 2*bands*len(axes)) positional encoding of the fixed reference coordinates:
+    sin / cos(2^k pi u), k = 0..bands-1, of each axis in `axes` rescaled to u in
+    [0, 1] over the mesh bounding box. Default y, z: the cross4 mesh has one
+    element through x (mesh res W=2), so x is only the face bit 0/1 that the raw
+    coordinate input already carries. Bands 0 is the domain scale; the finest band's
     wavelength is 2^(2-bands) of it (bands 6: 1/16 of 11 tiles ~ 0.7 tile)."""
-    ref = torch.as_tensor(ref_coords, dtype=torch.float64)
+    ref = torch.as_tensor(ref_coords, dtype=torch.float64)[:, list(axes)]
     lo, hi = ref.min(0).values, ref.max(0).values
     u = (ref - lo) / (hi - lo).clamp_min(1e-12)
-    a = u[:, :, None] * (torch.pi * 2.0 ** torch.arange(bands, dtype=torch.float64))   # (N,3,bands)
-    return torch.cat([torch.sin(a), torch.cos(a)], dim=2).reshape(len(ref), 6 * bands).float()
+    a = u[:, :, None] * (torch.pi * 2.0 ** torch.arange(bands, dtype=torch.float64))   # (N,A,bands)
+    return torch.cat([torch.sin(a), torch.cos(a)], dim=2).reshape(len(ref), 2 * bands * len(axes)).float()
 
 
 class Batcher:
@@ -93,13 +95,14 @@ class Batcher:
         self._pe = {}
 
     def pos_enc(self, model):
-        """(N, 6*bands) Fourier features for this model's --pos_enc_bands, or None."""
+        """Fourier features for this model's --pos_enc_bands / --pos_enc_axes, or None."""
         bands = getattr(model, "pos_enc_bands", 0)
         if not bands:
             return None
-        if bands not in self._pe:
-            self._pe[bands] = fourier_features(self.s.ref_coords, bands).to(self.dev)
-        return self._pe[bands]
+        key = (bands, tuple(model.pos_enc_axes))
+        if key not in self._pe:
+            self._pe[key] = fourier_features(self.s.ref_coords, *key).to(self.dev)
+        return self._pe[key]
 
     def topo(self, B):
         if B not in self._topo:
@@ -584,7 +587,8 @@ def main():
                    help="1: every tile also gets its row offset from the loaded row and the loaded row (tile_in_dim 4)")
     p.add_argument("--pos_enc_bands", type=int, default=0,
                    help="hier: append sin/cos(2^k pi u) of the reference coords (u in [0,1], k < bands) to every "
-                        "node's input, 6*bands features (0 = off; see fourier_features)")
+                        "node's input, 2*bands per axis (0 = off; see fourier_features)")
+    p.add_argument("--pos_enc_axes", default="yz", help="coordinate axes the positional encoding covers")
     p.add_argument("--val_designs", type=int, default=200)
     p.add_argument("--val_max_designs", type=int, default=60)
     p.add_argument("--val_combos", type=int, default=4, help="per design: equal weights + (n-1) Dirichlet draws")
@@ -640,7 +644,9 @@ def main():
                             lin_act=bool(args.lin_act), tile_gate_bound=args.tile_gate_bound,
                             geo_spectral_norm=bool(args.geo_spectral_norm), thick_power=args.thick_power)
     else:
-        model_kwargs = dict(node_in_dim=6 + 6 * args.pos_enc_bands, pos_enc_bands=args.pos_enc_bands, edge_in_dim=4, hidden_dim=args.hidden_dim,
+        pe_axes = ["xyz".index(c) for c in args.pos_enc_axes] if args.pos_enc_bands else []
+        model_kwargs = dict(node_in_dim=6 + 2 * args.pos_enc_bands * len(pe_axes), pos_enc_bands=args.pos_enc_bands,
+                            pos_enc_axes=pe_axes, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,
                             coarse_dim=args.coarse_dim, cnn_depth=args.cnn_depth, node_out_dim=6)
     model = build_model(model_kwargs, use_checkpoint=bool(args.use_checkpoint)).to(dev)
