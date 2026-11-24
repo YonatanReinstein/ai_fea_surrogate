@@ -81,8 +81,13 @@ class HierarchicalGNNCNN(nn.Module):
                  use_checkpoint=False, checkpoint_fine_only=False,
                  num_pos_nodes=0, dropout=0.0, node_target_mean=0.0, node_target_std=1.0,
                  stress_ks_rho_mpa=0.15, coarse_dim=None, cnn_depth=3,
-                 predict_node_grad=False, node_out_dim=1, norm_mode="graph"):
+                 predict_node_grad=False, node_out_dim=1, norm_mode="graph", pos_enc_bands=0):
         super().__init__()
+        # pos_enc_bands: number of Fourier frequency bands of the node positional
+        # encoding the CALLER appends to x (training.train_dsig.fourier_features;
+        # node_in_dim already includes its 6*bands columns). Kept here so a
+        # checkpoint's model_kwargs tell every caller which features to build.
+        self.pos_enc_bands = int(pos_enc_bands)
         # norm_mode "node": per-edge LayerNorm in the message MLPs, so each graph's
         # output is independent of the batch; "graph" (the PyG default every
         # earlier checkpoint was trained with) pools one mean/std over the whole

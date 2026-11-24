@@ -60,6 +60,18 @@ def build_model(model_kwargs, **extra):
     return cls(**kw, **extra)
 
 
+def fourier_features(ref_coords, bands):
+    """(N, 6*bands) positional encoding of the fixed reference coordinates:
+    sin / cos(2^k pi u), k = 0..bands-1, of each axis rescaled to u in [0, 1]
+    over the mesh bounding box. Bands 0 is the domain scale; the finest band's
+    wavelength is 2^(2-bands) of it (bands 6: 1/16 of 11 tiles ~ 0.7 tile)."""
+    ref = torch.as_tensor(ref_coords, dtype=torch.float64)
+    lo, hi = ref.min(0).values, ref.max(0).values
+    u = (ref - lo) / (hi - lo).clamp_min(1e-12)
+    a = u[:, :, None] * (torch.pi * 2.0 ** torch.arange(bands, dtype=torch.float64))   # (N,3,bands)
+    return torch.cat([torch.sin(a), torch.cos(a)], dim=2).reshape(len(ref), 6 * bands).float()
+
+
 class Batcher:
     """Builds model inputs for B load rows of one design from a differentiable
     t (B,K) in dims order. The graph is the same for every design, so the
@@ -78,6 +90,16 @@ class Batcher:
         # each tile's row index (IRIT order ix + NX*iy), for the load-position features
         self.tile_row = torch.arange(static.K, device=dev) // static.NX
         self._topo = {}
+        self._pe = {}
+
+    def pos_enc(self, model):
+        """(N, 6*bands) Fourier features for this model's --pos_enc_bands, or None."""
+        bands = getattr(model, "pos_enc_bands", 0)
+        if not bands:
+            return None
+        if bands not in self._pe:
+            self._pe[bands] = fourier_features(self.s.ref_coords, bands).to(self.dev)
+        return self._pe[bands]
 
     def topo(self, B):
         if B not in self._topo:
@@ -97,7 +119,11 @@ class Batcher:
         st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
         x = torch.cat([self.ref.expand(B, N, 3), (load_w / st["lw_scale"])[..., None],
-                       self.anch.expand(B, N, 1), tn[:, self.node_tile][..., None]], dim=2).reshape(B * N, 6)
+                       self.anch.expand(B, N, 1), tn[:, self.node_tile][..., None]], dim=2)
+        pe = self.pos_enc(model)
+        if pe is not None:
+            x = torch.cat([x, pe.to(x.dtype).expand(B, N, -1)], dim=2)
+        x = x.reshape(B * N, x.size(2))
         flag = torch.zeros(B, K, device=self.dev, dtype=tn.dtype)   # explicit: core.fem_adjoint sets float64 as default
         for b, r in enumerate(rows):
             flag[b, self.load_tile[r]] = 1.0
@@ -556,6 +582,9 @@ def main():
     p.add_argument("--designs_per_step", type=int, default=2, help="load_linear: whole designs (all rows) per step")
     p.add_argument("--load_pos_features", type=int, default=1,
                    help="1: every tile also gets its row offset from the loaded row and the loaded row (tile_in_dim 4)")
+    p.add_argument("--pos_enc_bands", type=int, default=0,
+                   help="hier: append sin/cos(2^k pi u) of the reference coords (u in [0,1], k < bands) to every "
+                        "node's input, 6*bands features (0 = off; see fourier_features)")
     p.add_argument("--val_designs", type=int, default=200)
     p.add_argument("--val_max_designs", type=int, default=60)
     p.add_argument("--val_combos", type=int, default=4, help="per design: equal weights + (n-1) Dirichlet draws")
@@ -602,6 +631,7 @@ def main():
     bt = Batcher(static, st, dev)
 
     if args.arch == "load_linear":
+        assert args.pos_enc_bands == 0, "--pos_enc_bands is wired for --arch hier only"
         assert args.mirror_aug == 0, "--mirror_aug is per (design, row) case; not wired for load_linear"
         model_kwargs = dict(arch="load_linear", node_in_dim=5, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=1, num_pos_nodes=static.N, coarse_dim=args.coarse_dim,
@@ -610,7 +640,7 @@ def main():
                             lin_act=bool(args.lin_act), tile_gate_bound=args.tile_gate_bound,
                             geo_spectral_norm=bool(args.geo_spectral_norm), thick_power=args.thick_power)
     else:
-        model_kwargs = dict(node_in_dim=6, edge_in_dim=4, hidden_dim=args.hidden_dim,
+        model_kwargs = dict(node_in_dim=6 + 6 * args.pos_enc_bands, pos_enc_bands=args.pos_enc_bands, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,
                             coarse_dim=args.coarse_dim, cnn_depth=args.cnn_depth, node_out_dim=6)
     model = build_model(model_kwargs, use_checkpoint=bool(args.use_checkpoint)).to(dev)
