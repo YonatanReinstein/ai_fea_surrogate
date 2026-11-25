@@ -589,6 +589,8 @@ def main():
                    help="hier: append sin/cos(2^k pi u) of the reference coords (u in [0,1], k < bands) to every "
                         "node's input, 2*bands per axis (0 = off; see fourier_features)")
     p.add_argument("--pos_enc_axes", default="yz", help="coordinate axes the positional encoding covers")
+    p.add_argument("--node_emb", type=int, default=1,
+                   help="1: learned vector per mesh node (hidden_dim) added after the node encoder; 0: off")
     p.add_argument("--val_designs", type=int, default=200)
     p.add_argument("--val_max_designs", type=int, default=60)
     p.add_argument("--val_combos", type=int, default=4, help="per design: equal weights + (n-1) Dirichlet draws")
@@ -638,7 +640,7 @@ def main():
         assert args.pos_enc_bands == 0, "--pos_enc_bands is wired for --arch hier only"
         assert args.mirror_aug == 0, "--mirror_aug is per (design, row) case; not wired for load_linear"
         model_kwargs = dict(arch="load_linear", node_in_dim=5, edge_in_dim=4, hidden_dim=args.hidden_dim,
-                            tile_in_dim=1, num_pos_nodes=static.N, coarse_dim=args.coarse_dim,
+                            tile_in_dim=1, num_pos_nodes=static.N if args.node_emb else 0, coarse_dim=args.coarse_dim,
                             cnn_depth=args.cnn_depth, lin_dim=args.lin_dim, lin_layers=args.lin_layers,
                             gate_bound=args.gate_bound, full_readout=bool(args.full_readout),
                             lin_act=bool(args.lin_act), tile_gate_bound=args.tile_gate_bound,
@@ -647,7 +649,7 @@ def main():
         pe_axes = ["xyz".index(c) for c in args.pos_enc_axes] if args.pos_enc_bands else []
         model_kwargs = dict(node_in_dim=6 + 2 * args.pos_enc_bands * len(pe_axes), pos_enc_bands=args.pos_enc_bands,
                             pos_enc_axes=pe_axes, edge_in_dim=4, hidden_dim=args.hidden_dim,
-                            tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,
+                            tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N if args.node_emb else 0,
                             coarse_dim=args.coarse_dim, cnn_depth=args.cnn_depth, node_out_dim=6)
     model = build_model(model_kwargs, use_checkpoint=bool(args.use_checkpoint)).to(dev)
     model.set_tile_grid(static.NX, static.NY, 1)
