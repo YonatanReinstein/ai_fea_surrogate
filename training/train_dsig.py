@@ -84,32 +84,20 @@ class Batcher:
         self._grid = None
 
     def grid(self):
-        """Design-independent arrays of the grid CNN's node features:
-        avg (N,K) mean over the tiles a node belongs to (a node shared by two tiles
-        gets both, so the features are as mirror-symmetric as the mesh -- node_tile
-        keeps only the lower index); near (N,24) reference edge (dx, dy, dz, length)
-        to the neighbour on each side of the 3 grid axes, 0 where there is none."""
+        """(N,K) mean over the tiles a node belongs to: spreads per-tile values to the
+        grid CNN's nodes. A node shared by two tiles gets both (node_tile keeps only
+        the lower index)."""
         if self._grid is None:
             s = self.s
             avg = np.zeros((s.N, s.K), dtype=np.float32)
             avg[s.elements.reshape(-1), np.repeat(s.elem_tile, 8)] = 1.0
-            avg /= avg.sum(1, keepdims=True)
-            index, _ = grid_index(s.elements, s.ref_coords)
-            src, dst = s.edge_index.numpy()
-            step = index[dst] - index[src]
-            assert (np.abs(step).sum(1) == 1).all(), "a mesh edge is not one grid step"
-            axis = np.abs(step).argmax(1)
-            side = 2 * axis + (step[np.arange(len(step)), axis] > 0)
-            near = torch.zeros(s.N, 6, 4, device=self.dev, dtype=torch.float32)
-            near[torch.as_tensor(src), torch.as_tensor(side)] = (
-                s.edge_attr.to(self.dev) / self.st["edge_std"]).float()
-            self._grid = torch.as_tensor(avg, device=self.dev), near.reshape(s.N, 24)
+            self._grid = torch.as_tensor(avg / avg.sum(1, keepdims=True), device=self.dev)
         return self._grid
 
     def forward_grid(self, model, t, load_w, rows):
         """Grid CNN (utils/grid_cnn.py): same quantities as forward, all per node."""
         st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
-        avg, near = self.grid()
+        avg = self.grid()
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
         flag = torch.zeros(B, K, device=self.dev, dtype=tn.dtype)
         for b, r in enumerate(rows):
@@ -118,8 +106,7 @@ class Batcher:
         if model.load_pos_features:
             r = torch.as_tensor(rows, dtype=tn.dtype, device=self.dev)[:, None]
             tile += [(self.tile_row[None].to(tn.dtype) - r) / (self.s.NY - 1), (r / (self.s.NY - 1)).expand(B, K)]
-        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), near.expand(B, N, 24),
-             (load_w / st["lw_scale"])[..., None]]
+        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), (load_w / st["lw_scale"])[..., None]]
         with torch.autocast("cuda", enabled=False):     # thickness averaging at full precision
             x += [(f @ avg.T.to(f.dtype))[..., None] for f in tile]
         pred = model(torch.cat([v.to(tn.dtype) for v in x], dim=2))
@@ -662,7 +649,7 @@ def main():
                             geo_spectral_norm=bool(args.geo_spectral_norm), thick_power=args.thick_power)
     elif args.arch == "grid_cnn":
         index, shape = grid_index(static.elements, static.ref_coords)
-        model_kwargs = dict(arch="grid_cnn", node_in_dim=33 if args.load_pos_features else 31, num_nodes=static.N,
+        model_kwargs = dict(arch="grid_cnn", node_in_dim=9 if args.load_pos_features else 7, num_nodes=static.N,
                             grid_shape=shape, dims=tuple(int(d) for d in args.grid_dims.split(",")),
                             blocks=args.grid_blocks, node_out_dim=6, load_pos_features=bool(args.load_pos_features))
     else:
