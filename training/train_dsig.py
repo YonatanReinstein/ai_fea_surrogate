@@ -95,7 +95,8 @@ class Batcher:
         return self._grid
 
     def forward_grid(self, model, t, load_w, rows):
-        """Grid CNN (utils/grid_cnn.py): same quantities as forward, all per node."""
+        """Grid CNN (utils/grid_cnn.py): inputs as in forward, all per node, with the load
+        as the force on each node instead of its scaled share of the total."""
         st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
         avg = self.grid()
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
@@ -106,7 +107,8 @@ class Batcher:
         if model.load_pos_features:
             r = torch.as_tensor(rows, dtype=tn.dtype, device=self.dev)[:, None]
             tile += [(self.tile_row[None].to(tn.dtype) - r) / (self.s.NY - 1), (r / (self.s.NY - 1)).expand(B, K)]
-        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), (load_w / st["lw_scale"])[..., None]]
+        force = load_w * (float(self.s.cfg["load_N"]) / 1e6)      # MN on each node (load direction is fixed)
+        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), force[..., None]]
         with torch.autocast("cuda", enabled=False):     # thickness averaging at full precision
             x += [(f @ avg.T.to(f.dtype))[..., None] for f in tile]
         pred = model(torch.cat([v.to(tn.dtype) for v in x], dim=2))
