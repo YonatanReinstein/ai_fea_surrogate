@@ -50,13 +50,16 @@ from training.dsig_data import (DsigStatic, DesignDataset, available_designs, de
 from training.dsig_data import von_mises
 from utils.gnn_hierarchical_cnn import HierarchicalGNNCNN
 from utils.gnn_load_linear import LoadLinearGNNCNN
+from utils.grid_cnn import GridCNN
+from utils.structured_grid import grid_index
 
 
 def build_model(model_kwargs, **extra):
     """Model from a checkpoint's model_kwargs; arch "load_linear" (stress exactly
-    linear in the load, utils/gnn_load_linear.py) or the per-row hierarchical CNN."""
+    linear in the load, utils/gnn_load_linear.py), "grid_cnn" (U-Net over the whole
+    mesh as one grid, utils/grid_cnn.py) or the per-row hierarchical CNN."""
     kw = dict(model_kwargs)
-    cls = LoadLinearGNNCNN if kw.pop("arch", "hier") == "load_linear" else HierarchicalGNNCNN
+    cls = {"load_linear": LoadLinearGNNCNN, "grid_cnn": GridCNN}.get(kw.pop("arch", "hier"), HierarchicalGNNCNN)
     return cls(**kw, **extra)
 
 
@@ -78,6 +81,49 @@ class Batcher:
         # each tile's row index (IRIT order ix + NX*iy), for the load-position features
         self.tile_row = torch.arange(static.K, device=dev) // static.NX
         self._topo = {}
+        self._grid = None
+
+    def grid(self):
+        """Design-independent arrays of the grid CNN's node features:
+        avg (N,K) mean over the tiles a node belongs to (a node shared by two tiles
+        gets both, so the features are as mirror-symmetric as the mesh -- node_tile
+        keeps only the lower index); near (N,24) reference edge (dx, dy, dz, length)
+        to the neighbour on each side of the 3 grid axes, 0 where there is none."""
+        if self._grid is None:
+            s = self.s
+            avg = np.zeros((s.N, s.K), dtype=np.float32)
+            avg[s.elements.reshape(-1), np.repeat(s.elem_tile, 8)] = 1.0
+            avg /= avg.sum(1, keepdims=True)
+            index, _ = grid_index(s.elements, s.ref_coords)
+            src, dst = s.edge_index.numpy()
+            step = index[dst] - index[src]
+            assert (np.abs(step).sum(1) == 1).all(), "a mesh edge is not one grid step"
+            axis = np.abs(step).argmax(1)
+            side = 2 * axis + (step[np.arange(len(step)), axis] > 0)
+            near = torch.zeros(s.N, 6, 4, device=self.dev, dtype=torch.float32)
+            near[torch.as_tensor(src), torch.as_tensor(side)] = (
+                s.edge_attr.to(self.dev) / self.st["edge_std"]).float()
+            self._grid = torch.as_tensor(avg, device=self.dev), near.reshape(s.N, 24)
+        return self._grid
+
+    def forward_grid(self, model, t, load_w, rows):
+        """Grid CNN (utils/grid_cnn.py): same quantities as forward, all per node."""
+        st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
+        avg, near = self.grid()
+        tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
+        flag = torch.zeros(B, K, device=self.dev, dtype=tn.dtype)
+        for b, r in enumerate(rows):
+            flag[b, self.load_tile[r]] = 1.0
+        tile = [tn, flag]
+        if model.load_pos_features:
+            r = torch.as_tensor(rows, dtype=tn.dtype, device=self.dev)[:, None]
+            tile += [(self.tile_row[None].to(tn.dtype) - r) / (self.s.NY - 1), (r / (self.s.NY - 1)).expand(B, K)]
+        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), near.expand(B, N, 24),
+             (load_w / st["lw_scale"])[..., None]]
+        with torch.autocast("cuda", enabled=False):     # thickness averaging at full precision
+            x += [(f @ avg.T.to(f.dtype))[..., None] for f in tile]
+        pred = model(torch.cat([v.to(tn.dtype) for v in x], dim=2))
+        return pred.float() * st["y_std"] + st["y_mean"]
 
     def topo(self, B):
         if B not in self._topo:
@@ -94,6 +140,8 @@ class Batcher:
         """t (B,K) dims order, load_w (B,N) -> predicted stress (B,N,6) in MPa."""
         if getattr(model, "load_linear", False):
             return self.forward_rows(model, t, load_w[:, None])[:, 0]
+        if getattr(model, "grid_cnn", False):
+            return self.forward_grid(model, t, load_w, rows)
         st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
         x = torch.cat([self.ref.expand(B, N, 3), (load_w / st["lw_scale"])[..., None],
@@ -526,9 +574,12 @@ def main():
                         "designs per step from a pool of N (case_batches)")
     p.add_argument("--mirror_aug", type=float, default=0.0,
                    help="probability each training case is replaced by its exact y-mirror image (0 = off)")
-    p.add_argument("--arch", default="hier", choices=["hier", "load_linear"],
+    p.add_argument("--arch", default="hier", choices=["hier", "load_linear", "grid_cnn"],
                    help="hier: one forward per (design, row), load as an input feature; load_linear: stress "
-                        "exactly linear in the load (utils/gnn_load_linear.py), all rows of a design in one forward")
+                        "exactly linear in the load (utils/gnn_load_linear.py), all rows of a design in one forward; "
+                        "grid_cnn: per-row U-Net over the whole mesh as one grid (utils/grid_cnn.py)")
+    p.add_argument("--grid_dims", default="64,128,192,192,192", help="grid_cnn: channels per level, finest first")
+    p.add_argument("--grid_blocks", type=int, default=2, help="grid_cnn: residual convs per level and side")
     p.add_argument("--lin_dim", type=int, default=32, help="load_linear: channels per load case in the linear stream")
     p.add_argument("--lin_layers", type=int, default=2, help="load_linear: fine linear message-passing layers before "
                                                               "and after the tile U-Net (each)")
@@ -609,12 +660,20 @@ def main():
                             gate_bound=args.gate_bound, full_readout=bool(args.full_readout),
                             lin_act=bool(args.lin_act), tile_gate_bound=args.tile_gate_bound,
                             geo_spectral_norm=bool(args.geo_spectral_norm), thick_power=args.thick_power)
+    elif args.arch == "grid_cnn":
+        index, shape = grid_index(static.elements, static.ref_coords)
+        model_kwargs = dict(arch="grid_cnn", node_in_dim=33 if args.load_pos_features else 31, num_nodes=static.N,
+                            grid_shape=shape, dims=tuple(int(d) for d in args.grid_dims.split(",")),
+                            blocks=args.grid_blocks, node_out_dim=6, load_pos_features=bool(args.load_pos_features))
     else:
         model_kwargs = dict(node_in_dim=6, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,
                             coarse_dim=args.coarse_dim, cnn_depth=args.cnn_depth, node_out_dim=6)
     model = build_model(model_kwargs, use_checkpoint=bool(args.use_checkpoint)).to(dev)
     model.set_tile_grid(static.NX, static.NY, 1)
+    if args.arch == "grid_cnn":
+        model.set_grid(index)
+        print(f"[grid] {shape} points, {static.N / np.prod(shape):.0%} solid; levels {model.shapes}", flush=True)
     print(f"[model] {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
