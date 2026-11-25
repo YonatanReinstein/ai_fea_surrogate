@@ -94,23 +94,16 @@ class Batcher:
             self._grid = torch.as_tensor(avg / avg.sum(1, keepdims=True), device=self.dev)
         return self._grid
 
-    def forward_grid(self, model, t, load_w, rows):
-        """Grid CNN (utils/grid_cnn.py): inputs as in forward, all per node, with the load
-        as the force on each node instead of its scaled share of the total."""
-        st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
-        avg = self.grid()
+    def forward_grid(self, model, t, load_w):
+        """Grid CNN (utils/grid_cnn.py). Input per node (6): reference coords (3),
+        anchored, the force on the node (MN; its direction is fixed), thickness of its
+        tile. The load is described by the nodal forces only."""
+        st, B, N = self.st, t.size(0), self.s.N
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
-        flag = torch.zeros(B, K, device=self.dev, dtype=tn.dtype)
-        for b, r in enumerate(rows):
-            flag[b, self.load_tile[r]] = 1.0
-        tile = [tn, flag]
-        if model.load_pos_features:
-            r = torch.as_tensor(rows, dtype=tn.dtype, device=self.dev)[:, None]
-            tile += [(self.tile_row[None].to(tn.dtype) - r) / (self.s.NY - 1), (r / (self.s.NY - 1)).expand(B, K)]
-        force = load_w * (float(self.s.cfg["load_N"]) / 1e6)      # MN on each node (load direction is fixed)
-        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), force[..., None]]
+        force = load_w * (float(self.s.cfg["load_N"]) / 1e6)
         with torch.autocast("cuda", enabled=False):     # thickness averaging at full precision
-            x += [(f @ avg.T.to(f.dtype))[..., None] for f in tile]
+            t_node = tn @ self.grid().T.to(tn.dtype)
+        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), force[..., None], t_node[..., None]]
         pred = model(torch.cat([v.to(tn.dtype) for v in x], dim=2))
         return pred.float() * st["y_std"] + st["y_mean"]
 
@@ -130,7 +123,7 @@ class Batcher:
         if getattr(model, "load_linear", False):
             return self.forward_rows(model, t, load_w[:, None])[:, 0]
         if getattr(model, "grid_cnn", False):
-            return self.forward_grid(model, t, load_w, rows)
+            return self.forward_grid(model, t, load_w)
         st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
         x = torch.cat([self.ref.expand(B, N, 3), (load_w / st["lw_scale"])[..., None],
@@ -595,7 +588,7 @@ def main():
                         "--mix_pool) instead of whole designs; one geometry forward per case")
     p.add_argument("--designs_per_step", type=int, default=2, help="load_linear: whole designs (all rows) per step")
     p.add_argument("--load_pos_features", type=int, default=1,
-                   help="1: every tile also gets its row offset from the loaded row and the loaded row (tile_in_dim 4)")
+                   help="(not grid_cnn) 1: every tile also gets its row offset from the loaded row and the loaded row (tile_in_dim 4)")
     p.add_argument("--val_designs", type=int, default=200)
     p.add_argument("--val_max_designs", type=int, default=60)
     p.add_argument("--val_combos", type=int, default=4, help="per design: equal weights + (n-1) Dirichlet draws")
@@ -651,9 +644,9 @@ def main():
                             geo_spectral_norm=bool(args.geo_spectral_norm), thick_power=args.thick_power)
     elif args.arch == "grid_cnn":
         index, shape = grid_index(static.elements, static.ref_coords)
-        model_kwargs = dict(arch="grid_cnn", node_in_dim=9 if args.load_pos_features else 7, num_nodes=static.N,
+        model_kwargs = dict(arch="grid_cnn", node_in_dim=6, num_nodes=static.N,
                             grid_shape=shape, dims=tuple(int(d) for d in args.grid_dims.split(",")),
-                            blocks=args.grid_blocks, node_out_dim=6, load_pos_features=bool(args.load_pos_features))
+                            blocks=args.grid_blocks, node_out_dim=6)
     else:
         model_kwargs = dict(node_in_dim=6, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,

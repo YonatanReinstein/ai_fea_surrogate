@@ -51,10 +51,9 @@ class GridCNN(nn.Module):
     grid_cnn = True
 
     def __init__(self, node_in_dim, num_nodes, grid_shape, dims=(64, 128, 192, 192, 192), blocks=2, node_out_dim=6,
-                 load_pos_features=True, use_checkpoint=False):
+                 use_checkpoint=False):
         super().__init__()
         assert not use_checkpoint, "use_checkpoint is not wired for grid_cnn"
-        self.load_pos_features = bool(load_pos_features)      # which features the caller builds (Batcher.forward_grid)
         self.grid_shape = tuple(grid_shape)
         shapes, strides = [self.grid_shape], []
         for _ in dims[1:]:
