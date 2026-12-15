@@ -302,6 +302,9 @@ def main():
     p.add_argument("--mesh_workers", type=int, default=10)
     p.add_argument("--claim", action="store_true", help="shared work queue instead of a fixed split")
     p.add_argument("--stale_min", type=float, default=30.0)
+    p.add_argument("--ids", default="",
+                   help="JSON file: a list of design indices, or a split.json (train + val); build only those "
+                        "(same sampler and seed, so design i is the full build's design i)")
     args = p.parse_args()
     for k, v in REQUIRED_ENV.items():
         if os.environ.get(k) != v:
@@ -360,6 +363,10 @@ def main():
 
     mine = (list(range(args.num_designs)) if args.claim
             else [i for i in range(args.num_designs) if i % args.num_workers == args.worker])
+    if args.ids:
+        sel = json.load(open(args.ids))
+        sel = set(sel["train"] + sel["val"]) if isinstance(sel, dict) else set(sel)
+        mine = [i for i in mine if i in sel]
     size_gb = dir_size_gb(out)
     t_start, done, stop = time.time(), 0, False
     for _pass in range(1000 if args.claim else 1):

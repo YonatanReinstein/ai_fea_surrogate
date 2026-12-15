@@ -33,6 +33,9 @@ KS relative error, and dKS/dt from one backward pass against the exact label
 (cosine, wrong-way mass, sign agreement) next to the constant-direction
 control; single loads also report the directional dS relative error.
 Every epoch is saved as epoch_NNN.pt; best.pt = best combination median cosine.
+
+--arch tile_tf: utils/tile_transformer.py -- one token per tile, a transformer
+across the tiles at the bottleneck of a conv U-Net; same node inputs as grid_cnn.
 """
 import argparse
 import collections
@@ -52,6 +55,7 @@ from utils.gnn_hierarchical_cnn import HierarchicalGNNCNN
 from utils.gnn_load_linear import LoadLinearGNNCNN
 from utils.grid_cnn import GridCNN
 from utils.structured_grid import grid_index
+from utils.tile_transformer import TileTransformer
 
 
 def build_model(model_kwargs, **extra):
@@ -59,7 +63,7 @@ def build_model(model_kwargs, **extra):
     linear in the load, utils/gnn_load_linear.py), "grid_cnn" (U-Net over the whole
     mesh as one grid, utils/grid_cnn.py) or the per-row hierarchical CNN."""
     kw = dict(model_kwargs)
-    cls = {"load_linear": LoadLinearGNNCNN, "grid_cnn": GridCNN}.get(kw.pop("arch", "hier"), HierarchicalGNNCNN)
+    cls = {"load_linear": LoadLinearGNNCNN, "grid_cnn": GridCNN, "tile_tf": TileTransformer}.get(kw.pop("arch", "hier"), HierarchicalGNNCNN)
     return cls(**kw, **extra)
 
 
@@ -556,12 +560,18 @@ def main():
                         "designs per step from a pool of N (case_batches)")
     p.add_argument("--mirror_aug", type=float, default=0.0,
                    help="probability each training case is replaced by its exact y-mirror image (0 = off)")
-    p.add_argument("--arch", default="hier", choices=["hier", "load_linear", "grid_cnn"],
+    p.add_argument("--arch", default="hier", choices=["hier", "load_linear", "grid_cnn", "tile_tf"],
                    help="hier: one forward per (design, row), load as an input feature; load_linear: stress "
                         "exactly linear in the load (utils/gnn_load_linear.py), all rows of a design in one forward; "
-                        "grid_cnn: per-row U-Net over the whole mesh as one grid (utils/grid_cnn.py)")
+                        "grid_cnn: per-row U-Net over the whole mesh as one grid (utils/grid_cnn.py); "
+                        "tile_tf: one token per tile, transformer across tiles (utils/tile_transformer.py)")
     p.add_argument("--grid_dims", default="64,128,192,192,192", help="grid_cnn: channels per level, finest first")
-    p.add_argument("--grid_blocks", type=int, default=2, help="grid_cnn: residual convs per level and side")
+    p.add_argument("--grid_blocks", type=int, default=2,
+                   help="grid_cnn: residual convs per level and side; tile_tf: per stage (stem, tile levels, decoder)")
+    p.add_argument("--tile_dims", default="64,128,192", help="tile_tf: channels per level inside a tile, finest first")
+    p.add_argument("--tf_dim", type=int, default=192, help="tile_tf: token width")
+    p.add_argument("--tf_depth", type=int, default=6, help="tile_tf: transformer layers")
+    p.add_argument("--tf_heads", type=int, default=6, help="tile_tf: attention heads")
     p.add_argument("--lin_dim", type=int, default=32, help="load_linear: channels per load case in the linear stream")
     p.add_argument("--lin_layers", type=int, default=2, help="load_linear: fine linear message-passing layers before "
                                                               "and after the tile U-Net (each)")
@@ -647,6 +657,15 @@ def main():
         model_kwargs = dict(arch="grid_cnn", node_in_dim=6, num_nodes=static.N,
                             grid_shape=shape, dims=tuple(int(d) for d in args.grid_dims.split(",")),
                             blocks=args.grid_blocks, node_out_dim=6)
+    elif args.arch == "tile_tf":
+        index, shape = grid_index(static.elements, static.ref_coords)
+        ext = [np.ptp(index[np.unique(static.elements[static.elem_tile == k])], axis=0) + 1 for k in range(static.K)]
+        tdims = tuple(int(d) for d in args.tile_dims.split(","))
+        model_kwargs = dict(arch="tile_tf", node_in_dim=6, num_nodes=static.N, grid_shape=shape, num_tiles=static.K,
+                            box=tuple(int(x) for x in np.max(ext, axis=0)), stem_dim=tdims[0], tile_dims=tdims,
+                            d_model=args.tf_dim, depth=args.tf_depth, heads=args.tf_heads,
+                            stem_blocks=args.grid_blocks, tile_blocks=args.grid_blocks, dec_blocks=args.grid_blocks,
+                            node_out_dim=6)
     else:
         model_kwargs = dict(node_in_dim=6, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,
@@ -656,6 +675,10 @@ def main():
     if args.arch == "grid_cnn":
         model.set_grid(index)
         print(f"[grid] {shape} points, {static.N / np.prod(shape):.0%} solid; levels {model.shapes}", flush=True)
+    elif args.arch == "tile_tf":
+        model.set_grid(index, static.elements, static.elem_tile, static.NX)
+        print(f"[grid] {shape} points, {static.N / np.prod(shape):.0%} solid; {static.K} tile tokens, "
+              f"tile box levels {model.shapes}", flush=True)
     print(f"[model] {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
