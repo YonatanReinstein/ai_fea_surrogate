@@ -572,6 +572,7 @@ def main():
     p.add_argument("--tf_dim", type=int, default=192, help="tile_tf: token width")
     p.add_argument("--tf_depth", type=int, default=6, help="tile_tf: transformer layers")
     p.add_argument("--tf_heads", type=int, default=6, help="tile_tf: attention heads")
+    p.add_argument("--tf_qknorm", action="store_true", help="tile_tf: LayerNorm on q and k per head")
     p.add_argument("--lin_dim", type=int, default=32, help="load_linear: channels per load case in the linear stream")
     p.add_argument("--lin_layers", type=int, default=2, help="load_linear: fine linear message-passing layers before "
                                                               "and after the tile U-Net (each)")
@@ -663,7 +664,7 @@ def main():
         tdims = tuple(int(d) for d in args.tile_dims.split(","))
         model_kwargs = dict(arch="tile_tf", node_in_dim=6, num_nodes=static.N, grid_shape=shape, num_tiles=static.K,
                             box=tuple(int(x) for x in np.max(ext, axis=0)), stem_dim=tdims[0], tile_dims=tdims,
-                            d_model=args.tf_dim, depth=args.tf_depth, heads=args.tf_heads,
+                            d_model=args.tf_dim, depth=args.tf_depth, heads=args.tf_heads, qk_norm=args.tf_qknorm,
                             stem_blocks=args.grid_blocks, tile_blocks=args.grid_blocks, dec_blocks=args.grid_blocks,
                             node_out_dim=6)
     else:

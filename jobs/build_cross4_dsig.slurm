@@ -21,6 +21,9 @@
 cd "$SLURM_SUBMIT_DIR"; source env/bin/activate
 IRIT_BIN=${IRIT_BIN:-$PWD/irit/bin}; [ -d "$IRIT_BIN" ] || IRIT_BIN=/home/ryonatan/ai_fea_surrogate/irit/bin
 export PATH="$IRIT_BIN:$PATH" IRIT_PATH="$IRIT_BIN/"
+# CAD scratch on local /tmp. darwin: /tmp on galileo3 and newton8 has been full
+# (every design then fails) -- exclude them; /dev/shm is no way out, its folders
+# vanish mid-run (systemd removes a user's shm files when a session ends).
 export IRIT_TMP=/tmp/irit_${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}; mkdir -p "$IRIT_TMP"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
 export CROSS4_LOAD_PAD_THICKNESS=0 CROSS4_PAD_THICKNESS=0.1 FEA_LOAD_MODE=tile_nodes FEA_LOAD_WEIGHT=pyramid FEA_LOAD_N=5e7

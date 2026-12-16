@@ -55,9 +55,12 @@ class _TRes(nn.Module):
 
 class Block(nn.Module):
     """Pre-norm transformer encoder layer, attention written out (double-backward safe)."""
-    def __init__(self, d, heads, mlp_ratio=4):
+    def __init__(self, d, heads, mlp_ratio=4, qk_norm=False):
         super().__init__()
         self.h = heads
+        # QK-norm: LayerNorm on q and k per head bounds the attention logits (tiletf_v1 diverged at epoch 4 without it)
+        self.qn = nn.LayerNorm(d // heads) if qk_norm else nn.Identity()
+        self.kn = nn.LayerNorm(d // heads) if qk_norm else nn.Identity()
         self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
         self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)
         self.mlp = nn.Sequential(nn.Linear(d, mlp_ratio * d), nn.GELU(), nn.Linear(mlp_ratio * d, d))
@@ -65,6 +68,7 @@ class Block(nn.Module):
     def forward(self, x):
         B, T, D = x.shape
         q, k, v = self.qkv(self.n1(x)).view(B, T, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
+        q, k = self.qn(q), self.kn(k)
         a = torch.softmax((q @ k.transpose(-1, -2)) / math.sqrt(D // self.h), dim=-1)
         x = x + self.proj((a @ v).transpose(1, 2).reshape(B, T, D))
         return x + self.mlp(self.n2(x))
@@ -98,7 +102,7 @@ class TileTransformer(nn.Module):
 
     def __init__(self, node_in_dim, num_nodes, grid_shape, num_tiles, box, stem_dim=64, tile_dims=(64, 128, 192),
                  d_model=192, depth=6, heads=6, stem_blocks=2, tile_blocks=2, dec_blocks=2, node_out_dim=6,
-                 use_checkpoint=False):
+                 use_checkpoint=False, qk_norm=False):
         super().__init__()
         assert not use_checkpoint, "use_checkpoint is not wired for tile_tf"
         assert tile_dims[0] == stem_dim
@@ -131,7 +135,7 @@ class TileTransformer(nn.Module):
         flat = tile_dims[-1] * int(np.prod(shapes[-1]))
         self.tok_norm = ChanNorm(tile_dims[-1])
         self.to_tok = nn.Linear(flat, d_model)
-        self.blocks = nn.ModuleList([Block(d_model, heads) for _ in range(depth)])
+        self.blocks = nn.ModuleList([Block(d_model, heads, qk_norm=qk_norm) for _ in range(depth)])
         self.tok_out_norm = nn.LayerNorm(d_model)
         self.from_tok = nn.Linear(d_model, flat)
         self.tbott = nn.ModuleList([_TRes(tile_dims[-1], shapes[-1]) for _ in range(tile_blocks)])
