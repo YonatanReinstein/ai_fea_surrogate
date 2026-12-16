@@ -288,6 +288,33 @@ def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True):
     return out, shared
 
 
+def mesh_design(dims, bc, rows, F):
+    """--mesh_only: mesh the design (no solve) and build the nodal forces of
+    every row, in the same node order as solve_design (sorted node ids)."""
+    from core.IritModel import IritCModel
+    from core.component import Component
+    m = IritCModel(f"data/{GEOMETRY}/CAD_model/model", dims_dict=dims, mesh_threads=1, fixed_dims=bc.fixed_dims())
+    c = Component(CAD_model=m, young=2e11, poisson=0.3)
+    c.generate_mesh(*bc.mesh_resolution())
+    mesh = c.mesh
+    mesh.anchor_nodes_by_condition(bc.anchor_condition)
+    nodes = {n.id: n for n in mesh.all_nodes()}
+    ids = sorted(nodes)
+    idx = {nid: k for k, nid in enumerate(ids)}
+    elements = {e.id: [n.id for n in e.nodes][:8] for e in mesh.all_elements()}
+    Fc = np.zeros((len(rows), len(ids), 3))
+    for k, r in enumerate(rows):
+        mesh.clear_forces()
+        mesh._apply_node_load(load_spec(bc, r, F))
+        for nid, n in nodes.items():
+            if any(n.forces):
+                Fc[k, idx[nid]] = n.forces
+        assert np.allclose(Fc[k].sum(0), (0.0, -F, 0.0), rtol=1e-9, atol=1e-3)
+    conn = np.array([[idx[n] for n in elements[e]] for e in sorted(elements)], np.int32)
+    shared = dict(node_ids=np.array(ids, np.int64), elements=conn)
+    return dict(coords=np.array([nodes[n].coords for n in ids]), F=Fc), shared
+
+
 U_SCALE = 1e3          # U and dU are stored in mm (the solve is in m)
 
 
@@ -335,6 +362,11 @@ def main():
     p.add_argument("--save_u", action="store_true",
                    help="also store the displacement view of each solve: U, dU/dt, the nodal forces and the "
                         "tile -> node-motion Jacobian (see the module docstring)")
+    p.add_argument("--designs_file", default="",
+                   help="JSON {designs: [dims dict, ...], kinds: [...]}: build these instead of the sampler's")
+    p.add_argument("--mesh_only", action="store_true",
+                   help="no solve: store only t, coords and the nodal forces F (C,N,3) -- unlabeled designs "
+                        "for an equilibrium loss. Put the labeled set's mesh.npz in --output_dir first")
     p.add_argument("--du_dtype", default="float16", choices=["float16", "float32"])
     p.add_argument("--ids", default="",
                    help="JSON file: a list of design indices, or a split.json (train + val); build only those "
@@ -346,6 +378,8 @@ def main():
     if os.environ.get("CROSS4_FIXED_END_RADIUS", "0") not in ("", "0"):
         sys.exit("CROSS4_FIXED_END_RADIUS must be unset/0: a fixed load end makes the geometry depend on the load row")
     out = args.output_dir
+    if args.mesh_only and not os.path.exists(f"{out}/mesh.npz"):
+        sys.exit("--mesh_only: copy the labeled set's mesh.npz into --output_dir first (connectivity check)")
     os.makedirs(f"{out}/designs", exist_ok=True)
     bc = importlib.import_module(f"data.{GEOMETRY}.boundary_conditions")
     NX, NY, NZ = bc.tile_grid()
@@ -355,7 +389,12 @@ def main():
 
     amp = tuple(float(v) for v in args.amplitude_range.split(","))
     frac = tuple(float(v) for v in args.mix.split(","))
-    designs, kinds = sample_mix(args.num_designs, args.seed, frac, amp, t_min=args.t_min)
+    if args.designs_file:               # an explicit design list instead of the sampler
+        z = json.load(open(args.designs_file))
+        designs, kinds = z["designs"], z.get("kinds", ["file"] * len(z["designs"]))
+        args.num_designs = len(designs)
+    else:
+        designs, kinds = sample_mix(args.num_designs, args.seed, frac, amp, t_min=args.t_min)
     keys = [f"d{i + 1}" for i in range(NX * NY * NZ)]
     if args.worker == 0:
         cfg = {"geometry": GEOMETRY, "num_designs": args.num_designs, "seed": args.seed,
@@ -424,7 +463,10 @@ def main():
             dims = {k: float(designs[i][k]) for k in keys}
             t0 = time.time()
             try:
-                s, shared = solve_design(dims, bc, rows, F, args.stress_ks_rho_mpa, workers=args.mesh_workers)
+                if args.mesh_only:
+                    s, shared = mesh_design(dims, bc, rows, F)
+                else:
+                    s, shared = solve_design(dims, bc, rows, F, args.stress_ks_rho_mpa, workers=args.mesh_workers)
             except Exception as e:
                 print(f"[worker {args.worker}] design {i} FAILED: {str(e).splitlines()[0][:200]}", flush=True)
                 open(path[:-4] + ".failed", "w").write(str(e)[:2000])
@@ -443,6 +485,19 @@ def main():
             if hashlib.sha1(ref["elements"].tobytes() + ref["node_ids"].tobytes()).hexdigest() != h:
                 print(f"[worker {args.worker}] design {i}: mesh connectivity differs from mesh.npz -- skipped", flush=True)
                 open(path[:-4] + ".failed", "w").write("mesh connectivity differs from mesh.npz")
+                continue
+            if args.mesh_only:
+                tmp = f"{path}.tmp{os.getpid()}.npz"
+                np.savez(tmp, t=np.array([dims[k] for k in keys], np.float32),
+                         coords=s["coords"].astype(np.float32), F=s["F"].astype(np.float32))
+                os.replace(tmp, path)
+                if args.claim:
+                    try:
+                        os.remove(f"{out}/claims/{i:05d}")
+                    except OSError:
+                        pass
+                done += 1
+                progress += 1
                 continue
             if np.abs(s["dS"]).max() > 6e4:
                 print(f"[worker {args.worker}] design {i}: |dS| {np.abs(s['dS']).max():.3g} overflows float16 -- skipped", flush=True)

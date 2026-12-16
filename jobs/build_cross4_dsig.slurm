@@ -17,7 +17,9 @@
 #   sbatch --array=0-23 --nodelist=protagoras jobs/build_cross4_dsig.slurm
 # Only some designs (same sampler, so design i is the full build's design i):
 #   IDS=<split.json or id list>. SAVE_U=1 also stores U, dU/dt (float32), F and dX/dt
-#   (the displacement view for the physics-supervised surrogate, ~480 MB/design). darwin: MESH_WORKERS=1 (the spawn mesh pool dies
+#   (the displacement view for the physics-supervised surrogate, ~480 MB/design).
+#   DESIGNS_FILE=<json {designs, kinds}> builds that list instead of the sampler's;
+#   MESH_ONLY=1 meshes only (coords + nodal forces, no solve; copy mesh.npz into OUT first). darwin: MESH_WORKERS=1 (the spawn mesh pool dies
 #   with SemLock errors on galileo3; 1 = meshing in-process).
 cd "$SLURM_SUBMIT_DIR"; source env/bin/activate
 IRIT_BIN=${IRIT_BIN:-$PWD/irit/bin}; [ -d "$IRIT_BIN" ] || IRIT_BIN=/home/ryonatan/ai_fea_surrogate/irit/bin
@@ -32,5 +34,5 @@ unset FEA_MESH_RES CROSS4_LEG_RULE FEA_LOAD_ROW CROSS4_FIXED_END_RADIUS TOPOPT_K
 OUT=${OUT:-data/cross4_11x11/dataset_dsig_2500_tmin003}
 python -u -m datasets.build_cross4_dsig_dataset --output_dir "$OUT" --num_designs 2500 --seed 42 --t_min "${T_MIN:-0.03}" \
     --claim --worker "${SLURM_ARRAY_TASK_ID:-0}" --max_gb 740 --min_free_gb 50 --mesh_workers "${MESH_WORKERS:-2}" ${IDS:+--ids "$IDS"} \
-    ${SAVE_U:+--save_u --du_dtype float32}
+    ${SAVE_U:+--save_u --du_dtype float32} ${DESIGNS_FILE:+--designs_file "$DESIGNS_FILE"} ${MESH_ONLY:+--mesh_only}
 rm -rf "$IRIT_TMP"
