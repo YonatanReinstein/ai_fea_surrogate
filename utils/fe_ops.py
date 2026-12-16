@@ -18,7 +18,9 @@ E's unit (Pa for E = 2e11), forces in N.
 import numpy as np
 import torch
 
-from core.fem_adjoint import _elastic, _btdb, gauss_to_node, _dN, _GP, _selector
+_dtype = torch.get_default_dtype()
+from core.fem_adjoint import _elastic, _btdb, gauss_to_node, _dN, _GP, _selector   # noqa: E402
+torch.set_default_dtype(_dtype)     # core.fem_adjoint sets float64 as the default on import; undo that here
 
 
 # Device-aware copies of core.fem_adjoint._geom / _bubble_B / _B (those build
@@ -115,3 +117,15 @@ class FEOps:
         fe = fe.reshape(U.shape[0], -1, 8, 3).norm(dim=-1)
         out = torch.zeros(U.shape[0], self.N, dtype=fe.dtype, device=fe.device)
         return out.index_add(1, self.conn.reshape(-1), fe.reshape(U.shape[0], -1))
+
+    def residual_flow(self, X, U, F):
+        """(K U - F with anchored DOFs zeroed (B,N,3), per-node force flow (B,N)),
+        from one stress evaluation."""
+        sig, geo = self.gauss_stress(X, U)
+        lead = "m" if geo["B"].dim() == 4 else "bm"
+        fe = torch.einsum(f"{lead}pkj,bmpk,{lead}p->bmj", geo["B"], sig, geo["detJ"]).reshape(U.shape[0], -1, 8, 3)
+        idx = self.conn.reshape(-1)
+        fint = torch.zeros(U.shape[0], self.N, 3, dtype=fe.dtype, device=fe.device).index_add(1, idx, fe.reshape(U.shape[0], -1, 3))
+        flow = torch.zeros(U.shape[0], self.N, dtype=fe.dtype, device=fe.device).index_add(
+            1, idx, fe.norm(dim=-1).reshape(U.shape[0], -1))
+        return (fint - F).masked_fill(self.anchored[None, :, None], 0.0), flow

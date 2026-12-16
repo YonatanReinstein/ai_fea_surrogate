@@ -34,6 +34,18 @@ KS relative error, and dKS/dt from one backward pass against the exact label
 control; single loads also report the directional dS relative error.
 Every epoch is saved as epoch_NNN.pt; best.pt = best combination median cosine.
 
+--predict_u (grid_cnn, a --save_u dataset): the model outputs the nodal
+DISPLACEMENT u (3 per node) and the stress is the solver's own C3D8I recovery
+of it (utils/fe_ops.py) on the design's node coordinates X(t) -- the stored
+coords moved along the stored dX/dt, so d/dt of the stress (the Sobolev term,
+dKS/dt) includes the mesh motion exactly as the labels do. Losses: the stress
+value and Sobolev terms as above (stress standardized by the S statistics),
+--u_weight x the standardized displacement MSE, and with --eq_weight the
+equilibrium residual |K(X) u - F| / (|force flow| + |F|) per case (smoothly
+saturated r/(1+r/2)) on the labeled cases (--eq_labeled) and on
+--unlabeled_per_step cases per step from --unlabeled_data (mesh-only designs:
+no labels, the residual is their only loss).
+
 --arch tile_tf: utils/tile_transformer.py -- one token per tile, a transformer
 across the tiles at the bottleneck of a conv U-Net; same node inputs as grid_cnn.
 """
@@ -48,8 +60,9 @@ import time
 import numpy as np
 import torch
 
-from training.dsig_data import (DsigStatic, DesignDataset, available_designs, design_ks, design_path,
-                                mirror_case, mirror_maps)
+from training.dsig_data import (DsigStatic, DesignDataset, UnlabeledDataset, available_designs, design_ks,
+                                design_path, mirror_case, mirror_maps)
+from utils.fe_ops import FEOps
 from training.dsig_data import von_mises
 from utils.gnn_hierarchical_cnn import HierarchicalGNNCNN
 from utils.gnn_load_linear import LoadLinearGNNCNN
@@ -110,6 +123,46 @@ class Batcher:
         x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), force[..., None], t_node[..., None]]
         pred = model(torch.cat([v.to(tn.dtype) for v in x], dim=2))
         return pred.float() * st["y_std"] + st["y_mean"]
+
+    # ---- displacement-output model (--predict_u) ----------------------------
+    def enable_u(self, ops):
+        self.ops, self.u_mode = ops, True
+
+    def geom(self, X0, t0, t, Dt):
+        """Node coordinates X(t) (B,N,3): X0 moved along the stored dX/dt, linear in
+        t around t0 = the design's own t, so X(t0) = X0 and autograd d/dt carries
+        the mesh motion. Dt: per case (node (nnz,), tile (nnz,) dims order, v (nnz,3))."""
+        out = []
+        for b in range(t.size(0)):
+            node, tile, v = Dt[b]
+            dx = (t[b] - t0[b]).float()[tile][:, None] * v.float()
+            out.append(X0[b].float().index_add(0, node, dx))
+        return torch.stack(out)
+
+    def stress_u(self, model, t, load_w, X):
+        """(stress (B,N,6) MPa from the predicted displacement, u (B,N,3) mm)."""
+        u = self.forward_grid(model, t, load_w)
+        with torch.autocast("cuda", enabled=False):      # strain = small differences of u: full precision
+            S = self.ops.nodal_stress(X.float(), u.float() / 1e3) / 1e6
+        return S, u
+
+    def eq_rel(self, X, u, F):
+        """(B,) relative equilibrium residual |K(X) u - F| / (|force flow| + |F|)."""
+        with torch.autocast("cuda", enabled=False):
+            r, flow = self.ops.residual_flow(X.float(), u.float() / 1e3, F.float())
+        return r.flatten(1).norm(dim=1) / (flow.detach().norm(dim=1) + F.float().flatten(1).norm(dim=1))
+
+    def forward_case(self, model, t, lw, rows, d):
+        """validate()'s forward for the C rows of one design d (t (C,K) requires grad)."""
+        if not getattr(self, "u_mode", False):
+            return self.forward(model, t, lw, rows)
+        C, dev = t.size(0), self.dev
+        X0 = d["coords"].to(dev).float()[None].expand(C, -1, -1)
+        Dt = [(d["Dt_node"].to(dev), d["Dt_tile"].to(dev), d["Dt_v"].to(dev))] * C
+        X = self.geom(X0, d["t"].to(dev)[None].expand(C, -1), t, Dt)
+        S, u = self.stress_u(model, t, lw, X)
+        self._last = (X.detach(), u.detach(), d["F"].to(dev).float(), d["U"].to(dev).float())
+        return S
 
     def topo(self, B):
         if B not in self._topo:
@@ -401,6 +454,50 @@ def case_batches(loader, rows, B, pool_size, rng, mirror=None):
         yield pack(cases)
 
 
+def u_case_batches(loader, rows, B, pool_size, rng):
+    """case_batches (mixed-design pool) for --predict_u: the same 5 items plus a dict
+    of the displacement view per case (X0 coords, U, F, and the sparse dX/dt)."""
+    C = len(rows)
+
+    def pack(cases):
+        st_ = lambda f: torch.stack([f(d, c) for d, c in cases])
+        ex = dict(X0=st_(lambda d, c: d["coords"]), U=st_(lambda d, c: d["U"][c]), F=st_(lambda d, c: d["F"][c]),
+                  Dt=[(d["Dt_node"], d["Dt_tile"], d["Dt_v"]) for d, c in cases])
+        return (st_(lambda d, c: d["t"]), st_(lambda d, c: d["load_w"][c]), st_(lambda d, c: d["S"][c]),
+                st_(lambda d, c: d["dS"][c]), [rows[c] for d, c in cases], ex)
+    it = iter(loader)
+    pool = []
+
+    def refill():
+        while len(pool) < max(pool_size, B):
+            d = next(it, None)
+            if d is None:
+                return
+            left = list(range(C))
+            rng.shuffle(left)
+            pool.append([d, left])
+    refill()
+    while pool:
+        pick = rng.sample(range(len(pool)), min(B, len(pool)))
+        cases = [(pool[k][0], pool[k][1].pop()) for k in pick]
+        pool[:] = [e for e in pool if e[1]]
+        refill()
+        yield pack(cases)
+
+
+def unlabeled_batches(loader, n, rng):
+    """Endless batches of n unlabeled cases (one random load row of each design):
+    (t (n,K), load_w (n,N), coords (n,N,3), F (n,N,3))."""
+    buf = []
+    while True:
+        for d in loader:
+            c = rng.randrange(d["F"].shape[0])
+            buf.append((d["t"], d["load_w"][c], d["coords"], d["F"][c]))
+            if len(buf) == n:
+                yield tuple(torch.stack([x[i] for x in buf]) for i in range(4))
+                buf = []
+
+
 def design_batches(loader, B):
     """Load-linear training: batches of B whole designs, every row of each
     (t (B,K), load_w (B,C,N), S (B,C,N,6), dS (B,C,K,N,6) f16). The loader is
@@ -415,18 +512,22 @@ def design_batches(loader, B):
         yield tuple(torch.stack([x[k] for x in buf]) for k in ("t", "load_w", "S", "dS"))
 
 
-def compute_stats(static, ids, rng):
-    ys, ts, lws = [], [], []
+def compute_stats(static, ids, rng, u_mode=False):
+    ys, ts, lws, us = [], [], [], []
     for i in rng.sample(ids, min(40, len(ids))):
         z = np.load(design_path(static.root, i))
         ys.append(torch.as_tensor(z["S"][:, ::3]).reshape(-1, 6).double())
+        if u_mode:
+            us.append(torch.as_tensor(z["U"][:, ::3]).reshape(-1, 3).double())
         ts.append(torch.as_tensor(z["t"]).double())
         c = z["coords"].astype(np.float64)
         lws.append(np.concatenate([static.load_weights(c, r)[static.load_nodes[r]] for r in static.rows]))
     y, t = torch.cat(ys), torch.cat(ts)
     ref = torch.as_tensor(static.ref_coords)
     e = static.edge_attr.double()
-    return {"y_mean": y.mean(0).float(), "y_std": y.std(0).float(),
+    out_mean, out_std = (torch.cat(us).mean(0), torch.cat(us).std(0)) if u_mode else (y.mean(0), y.std(0))
+    return {"y_mean": out_mean.float(), "y_std": out_std.float(),           # the model's output (S, or u in mm)
+            "s_mean": y.mean(0).float(), "s_std": y.std(0).float(),
             "t_mean": t.mean().float(), "t_std": t.std().float(),
             "lw_scale": torch.tensor(float(np.mean(np.concatenate(lws)))),
             "ref_mean": ref.mean(0).float(), "ref_std": ref.std(0).float(),
@@ -466,7 +567,12 @@ def validate(model, loader, bt, args, dev, ctrl):
         # training; 11 per-row forwards with retained graphs ran out of memory
         t = (t0[None] if lin else t0.expand(C, -1)).clone().requires_grad_(True)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(args.amp)):
-            S_p = bt.forward_rows(model, t, lw[None])[0] if lin else bt.forward(model, t, lw, rows)
+            S_p = bt.forward_rows(model, t, lw[None])[0] if lin else bt.forward_case(model, t, lw, rows, d)
+        if getattr(bt, "u_mode", False):
+            X_, u_, F_, U_ = bt._last
+            agg["single"].setdefault("eq_rel", []).extend(bt.eq_rel(X_, u_, F_).tolist())
+            agg["single"].setdefault("u_rel", []).extend(
+                ((u_ - U_).flatten(1).norm(dim=1) / U_.flatten(1).norm(dim=1)).tolist())
         # --- single loads ---
         ks_p = bt.ks(S_p, rho)
         if lin:
@@ -533,7 +639,9 @@ def fmt_val(v):
             f"  {part:6s} n={v[part + '/n']}: control cos {g('ctrl_cos_median'):+.3f} wrong-mass {g('ctrl_mass'):.1%} "
             f"sign {g('ctrl_sign'):.1%} | model cos {g('cos_median'):+.3f} wrong-mass {g('mass'):.1%} sign {g('sign'):.1%} "
             f"| KS rel {g('ks_rel_median'):.4f} (p90 {g('ks_rel_p90'):.4f}) vm rel {g('vm_rel_median'):.4f}"
-            + (f" dS-dir rel {g('dS_rel_median'):.4f} (p90 {g('dS_rel_p90'):.4f})" if part == "single" else ""))
+            + (f" dS-dir rel {g('dS_rel_median'):.4f} (p90 {g('dS_rel_p90'):.4f})" if part == "single" else "")
+            + (f" | u rel {g('u_rel_median'):.4f} equilibrium rel {g('eq_rel_median'):.4f} (p90 {g('eq_rel_p90'):.4f})"
+               if part == "single" and f"{part}/eq_rel_median" in v else ""))
     return "\n".join(lines)
 
 
@@ -600,6 +708,18 @@ def main():
     p.add_argument("--designs_per_step", type=int, default=2, help="load_linear: whole designs (all rows) per step")
     p.add_argument("--load_pos_features", type=int, default=1,
                    help="(not grid_cnn) 1: every tile also gets its row offset from the loaded row and the loaded row (tile_in_dim 4)")
+    p.add_argument("--predict_u", type=int, default=0,
+                   help="grid_cnn on a --save_u dataset: output the displacement; stress via utils/fe_ops (see top)")
+    p.add_argument("--u_weight", type=float, default=1.0, help="--predict_u: weight of the displacement MSE")
+    p.add_argument("--s_weight", type=float, default=1.0, help="--predict_u: weight of the stress value term")
+    p.add_argument("--s_loss", default="mse", choices=["mse", "rel"],
+                   help="--predict_u stress value term: standardized MSE, or per-case relative L2 saturated r/(1+r/2)")
+    p.add_argument("--eq_weight", type=float, default=0.0, help="--predict_u: weight of the equilibrium residual")
+    p.add_argument("--eq_labeled", type=int, default=1, help="--eq_weight: also on the labeled cases")
+    p.add_argument("--unlabeled_data", default="", help="--eq_weight: dir of --mesh_only designs")
+    p.add_argument("--unlabeled_per_step", type=int, default=4)
+    p.add_argument("--val2_data", default="",
+                   help="second validation set (same mesh), every design, validated every epoch as val2")
     p.add_argument("--val_designs", type=int, default=200)
     p.add_argument("--val_max_designs", type=int, default=60)
     p.add_argument("--val_combos", type=int, default=4, help="per design: equal weights + (n-1) Dirichlet draws")
@@ -638,12 +758,16 @@ def main():
     if os.path.exists(stats_path):
         st = torch.load(stats_path)
     else:
-        st = compute_stats(static, train_ids, rng)
+        st = compute_stats(static, train_ids, rng, u_mode=bool(args.predict_u))
         st["ctrl"] = control_directions(static, train_ids)
         torch.save(st, stats_path)
     ctrl = st.pop("ctrl")
     st = {k: v.to(dev) for k, v in st.items()}
     bt = Batcher(static, st, dev)
+    if args.predict_u:
+        assert args.arch == "grid_cnn" and args.mirror_aug == 0 and args.case_clip == 0
+        mp = json.load(open("data/cross4_11x11/CAD_model/material_properties.json"))
+        bt.enable_u(FEOps(static.elements, static.anchored, mp["young_modulus"], mp["poisson_ratio"]).to(dev))
 
     if args.arch == "load_linear":
         assert args.mirror_aug == 0, "--mirror_aug is per (design, row) case; not wired for load_linear"
@@ -657,7 +781,7 @@ def main():
         index, shape = grid_index(static.elements, static.ref_coords)
         model_kwargs = dict(arch="grid_cnn", node_in_dim=6, num_nodes=static.N,
                             grid_shape=shape, dims=tuple(int(d) for d in args.grid_dims.split(",")),
-                            blocks=args.grid_blocks, node_out_dim=6)
+                            blocks=args.grid_blocks, node_out_dim=3 if args.predict_u else 6)
     elif args.arch == "tile_tf":
         index, shape = grid_index(static.elements, static.ref_coords)
         ext = [np.ptp(index[np.unique(static.elements[static.elem_tile == k])], axis=0) + 1 for k in range(static.K)]
@@ -705,8 +829,18 @@ def main():
     mk_loader = lambda ds, shuffle, workers: torch.utils.data.DataLoader(
         ds, batch_size=1, shuffle=shuffle, num_workers=workers, collate_fn=lambda x: x[0],
         persistent_workers=True, prefetch_factor=2)
-    train_loader = mk_loader(DesignDataset(static, train_ids), True, args.workers)
-    val_loader = mk_loader(DesignDataset(static, val_ids[:args.val_max_designs]), False, 3)
+    wu = bool(args.predict_u)
+    train_loader = mk_loader(DesignDataset(static, train_ids, with_u=wu), True, args.workers)
+    val_loader = mk_loader(DesignDataset(static, val_ids[:args.val_max_designs], with_u=wu), False, 3)
+    val2_loader = None
+    if args.val2_data:
+        s2 = copy.copy(static)
+        s2.root = args.val2_data                        # same mesh and reference coords, other designs
+        val2_loader = mk_loader(DesignDataset(s2, available_designs(args.val2_data), with_u=wu), False, 3)
+    unl = None
+    if args.eq_weight > 0 and args.unlabeled_data:
+        unl = unlabeled_batches(mk_loader(UnlabeledDataset(static, args.unlabeled_data), True, 2),
+                                args.unlabeled_per_step, rng)
     log = open(os.path.join(args.run_dir, "log.jsonl"), "a")
     rows = static.rows
 
@@ -726,7 +860,14 @@ def main():
         if getattr(model, "thick_log_n", None) is not None:
             print("  thickness power n per stress component: "
                   + " ".join(f"{x:.3f}" for x in model.thick_log_n.detach().exp().tolist()), flush=True)
-        log.write(json.dumps({"step": step, "epoch": epoch, "val": v}) + "\n"); log.flush()
+        rec = {"step": step, "epoch": epoch, "val": v}
+        if val2_loader is not None:
+            a2 = copy.copy(args)
+            a2.val_max_designs = 10 ** 9
+            v2 = validate(model, val2_loader, bt, a2, dev, ctrl)
+            print(f"[val2] {args.val2_data} epoch {epoch}:\n" + fmt_val(v2), flush=True)
+            rec["val2"] = v2
+        log.write(json.dumps(rec) + "\n"); log.flush()
         return v
 
     mirror = (args.mirror_aug, *mirror_maps(static), static.NY) if args.mirror_aug > 0 else None
@@ -737,13 +878,17 @@ def main():
     for epoch in range(start_epoch, args.epochs):
         t_ep, ep_loss, ep_n, t_log = time.time(), 0.0, 0, time.time()
         run = {"loss": 0.0, "value": 0.0, "sob": 0.0, "r": 0.0, "gnorm": 0.0, "gmax": 0.0, "cmed": 0.0, "capped": 0.0,
-               "n": 0}
+               "u": 0.0, "eq": 0.0, "eq_unl": 0.0, "n": 0}
         if args.arch == "load_linear" and not args.case_batching:
             batches = ((t_b, lw_b, S_b, dS_b, None) for t_b, lw_b, S_b, dS_b in
                        design_batches(train_loader, args.designs_per_step))
+        elif args.predict_u:
+            batches = u_case_batches(train_loader, rows, args.graphs_per_step, args.mix_pool, rng)
         else:
             batches = case_batches(train_loader, rows, args.graphs_per_step, args.mix_pool, rng, mirror)
-        for t_b, lw_b, S_b, dS_b, rows_b in batches:
+        if not args.predict_u:
+            batches = ((*b, None) for b in batches)
+        for t_b, lw_b, S_b, dS_b, rows_b, ex in batches:
             B = t_b.size(0)
             lr = args.lr * lr_scale * min(1.0, (step + 1) / args.warmup_steps)
             for g in opt.param_groups:
@@ -752,8 +897,35 @@ def main():
             S_t = S_b.to(dev, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(args.amp)):
                 lw = lw_b.to(dev, non_blocking=True)
-                S_p = bt.forward_rows(model, t, lw) if rows_b is None else bt.forward(model, t, lw, rows_b)
-            value = (((S_p - S_t) / st["y_std"]) ** 2).mean()
+                if ex is not None:
+                    X = bt.geom(ex["X0"].to(dev), t_b.to(dev), t,
+                                [(a.to(dev), b_.to(dev), c_.to(dev)) for a, b_, c_ in ex["Dt"]])
+                    S_p, u_p = bt.stress_u(model, t, lw, X)
+                else:
+                    S_p = bt.forward_rows(model, t, lw) if rows_b is None else bt.forward(model, t, lw, rows_b)
+            value = (((S_p - S_t) / st["s_std"]) ** 2).mean()
+            if ex is not None:
+                if args.s_loss == "rel":
+                    r_s = rel_err(S_p, S_t, args.sob_node_power)
+                    value = (r_s / (1 + r_s / 2)).mean()
+                value = args.s_weight * value
+                value_u = (((u_p - ex["U"].to(dev)) / st["y_std"]) ** 2).mean()
+                value = value + args.u_weight * value_u
+                run["u"] += float(value_u)
+                if args.eq_weight > 0:
+                    terms = []
+                    if args.eq_labeled:
+                        r_eq = bt.eq_rel(X, u_p, ex["F"].to(dev))
+                        terms.append((r_eq / (1 + r_eq / 2)).mean())
+                        run["eq"] += float(r_eq.detach().mean())
+                    if unl is not None:
+                        tu, lwu, Xu, Fu = (x.to(dev, non_blocking=True) for x in next(unl))
+                        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(args.amp)):
+                            uu = bt.forward_grid(model, tu, lwu)
+                        r_un = bt.eq_rel(Xu, uu, Fu)
+                        terms.append((r_un / (1 + r_un / 2)).mean())
+                        run["eq_unl"] += float(r_un.detach().mean())
+                    value = value + args.eq_weight * sum(terms) / len(terms)
             loss, sob, rmean = value, torch.zeros((), device=dev), 0.0
             per_case = (((S_p - S_t) / st["y_std"]) ** 2).flatten(1).mean(1) if args.case_clip > 0 else None
             if args.sob_weight > 0:
@@ -816,7 +988,9 @@ def main():
             if step % 100 == 0:
                 dt, n = time.time() - t_log, run["n"]
                 print(f"[train] epoch {epoch} step {step} loss {run['loss'] / n:.4f} (value {run['value'] / n:.4f}, "
-                      f"sob {run['sob'] / n:.4f}, dS-dir rel {run['r'] / n:.3f}) lr {lr:.2e} "
+                      f"sob {run['sob'] / n:.4f}, dS-dir rel {run['r'] / n:.3f}"
+                      + (f", u {run['u'] / n:.4f}, eq rel {run['eq'] / n:.4f} unlabeled {run['eq_unl'] / n:.4f}"
+                         if args.predict_u else "") + f") lr {lr:.2e} "
                       f"grad {run['gnorm'] / n:.2f} (max {run['gmax']:.1f}) "
                       + (f"case-grad median {run['cmed'] / n:.2f}, {100 * run['capped'] / n:.1f}% cut >2x "
                          if args.case_clip > 0 else "") + f"{n / dt:.2f} steps/s "
