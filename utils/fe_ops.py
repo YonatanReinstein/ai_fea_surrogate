@@ -118,14 +118,29 @@ class FEOps:
         out = torch.zeros(U.shape[0], self.N, dtype=fe.dtype, device=fe.device)
         return out.index_add(1, self.conn.reshape(-1), fe.reshape(U.shape[0], -1))
 
-    def residual_flow(self, X, U, F):
-        """(K U - F with anchored DOFs zeroed (B,N,3), per-node force flow (B,N)),
-        from one stress evaluation."""
-        sig, geo = self.gauss_stress(X, U)
+    def nodal_from_gauss(self, sig):
+        """(B,M,8,6) integration-point stress -> (B,N,6) nodal-averaged (the dsig S),
+        the solver's recovery; linear, no geometry."""
+        sn = torch.einsum("np,bmpk->bmnk", self.G2N.to(sig), sig)
+        acc = torch.zeros(sig.shape[0], self.N, 6, dtype=sig.dtype, device=sig.device)
+        acc = acc.index_add(1, self.conn.reshape(-1), sn.reshape(sig.shape[0], -1, 6))
+        return acc / self.count.to(acc)[None, :, None]
+
+    def residual_flow_sig(self, X, sig, F):
+        """For an integration-point stress field sig (B,M,8,6) in E's unit:
+        (sum_e sum_p detJ B^T sig - F, anchored DOFs zeroed (B,N,3); per-node force
+        flow (B,N)). Linear in sig."""
+        geo = self._elements(X)
         lead = "m" if geo["B"].dim() == 4 else "bm"
-        fe = torch.einsum(f"{lead}pkj,bmpk,{lead}p->bmj", geo["B"], sig, geo["detJ"]).reshape(U.shape[0], -1, 8, 3)
+        B_ = sig.shape[0]
+        fe = torch.einsum(f"{lead}pkj,bmpk,{lead}p->bmj", geo["B"].to(sig), sig, geo["detJ"].to(sig)).reshape(B_, -1, 8, 3)
         idx = self.conn.reshape(-1)
-        fint = torch.zeros(U.shape[0], self.N, 3, dtype=fe.dtype, device=fe.device).index_add(1, idx, fe.reshape(U.shape[0], -1, 3))
-        flow = torch.zeros(U.shape[0], self.N, dtype=fe.dtype, device=fe.device).index_add(
-            1, idx, fe.norm(dim=-1).reshape(U.shape[0], -1))
+        fint = torch.zeros(B_, self.N, 3, dtype=fe.dtype, device=fe.device).index_add(1, idx, fe.reshape(B_, -1, 3))
+        flow = torch.zeros(B_, self.N, dtype=fe.dtype, device=fe.device).index_add(
+            1, idx, fe.norm(dim=-1).reshape(B_, -1))
         return (fint - F).masked_fill(self.anchored[None, :, None], 0.0), flow
+
+    def residual_flow(self, X, U, F):
+        """(K U - F with anchored DOFs zeroed (B,N,3), per-node force flow (B,N))."""
+        sig, _ = self.gauss_stress(X, U)
+        return self.residual_flow_sig(X, sig, F)
