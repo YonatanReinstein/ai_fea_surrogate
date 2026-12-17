@@ -228,6 +228,7 @@ def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True):
     tm["solve+stress"] = time.time() - _t; _t = time.time()
     out["_timing"] = tm
     if not need_ds:
+        out["_U"] = Uc
         return out, shared
 
     # ---- direct sensitivities, one tile at a time on its few elements ----
@@ -367,6 +368,9 @@ def main():
     p.add_argument("--mesh_only", action="store_true",
                    help="no solve: store only t, coords and the nodal forces F (C,N,3) -- unlabeled designs "
                         "for an equilibrium loss. Put the labeled set's mesh.npz in --output_dir first")
+    p.add_argument("--u_only", action="store_true",
+                   help="solve only (no dS/dt): t, coords, S, U (mm), F -- a displacement add-on for an existing "
+                        "dsig dataset built with the same sampler (copy its mesh.npz into --output_dir first)")
     p.add_argument("--du_dtype", default="float16", choices=["float16", "float32"])
     p.add_argument("--ids", default="",
                    help="JSON file: a list of design indices, or a split.json (train + val); build only those "
@@ -378,8 +382,8 @@ def main():
     if os.environ.get("CROSS4_FIXED_END_RADIUS", "0") not in ("", "0"):
         sys.exit("CROSS4_FIXED_END_RADIUS must be unset/0: a fixed load end makes the geometry depend on the load row")
     out = args.output_dir
-    if args.mesh_only and not os.path.exists(f"{out}/mesh.npz"):
-        sys.exit("--mesh_only: copy the labeled set's mesh.npz into --output_dir first (connectivity check)")
+    if (args.mesh_only or args.u_only) and not os.path.exists(f"{out}/mesh.npz"):
+        sys.exit("--mesh_only/--u_only: copy the labeled set's mesh.npz into --output_dir first (connectivity check)")
     os.makedirs(f"{out}/designs", exist_ok=True)
     bc = importlib.import_module(f"data.{GEOMETRY}.boundary_conditions")
     NX, NY, NZ = bc.tile_grid()
@@ -466,7 +470,8 @@ def main():
                 if args.mesh_only:
                     s, shared = mesh_design(dims, bc, rows, F)
                 else:
-                    s, shared = solve_design(dims, bc, rows, F, args.stress_ks_rho_mpa, workers=args.mesh_workers)
+                    s, shared = solve_design(dims, bc, rows, F, args.stress_ks_rho_mpa, workers=args.mesh_workers,
+                                             need_ds=not args.u_only)
             except Exception as e:
                 print(f"[worker {args.worker}] design {i} FAILED: {str(e).splitlines()[0][:200]}", flush=True)
                 open(path[:-4] + ".failed", "w").write(str(e)[:2000])
@@ -498,6 +503,21 @@ def main():
                         pass
                 done += 1
                 progress += 1
+                continue
+            if args.u_only:
+                tmp = f"{path}.tmp{os.getpid()}.npz"
+                np.savez(tmp, t=np.array([dims[k] for k in keys], np.float32), coords=s["coords"].astype(np.float32),
+                         S=s["S"].astype(np.float32), ks=s["ks"].astype(np.float32),
+                         U=(s["_U"] * U_SCALE).astype(np.float32), F=s["_F"].astype(np.float32))
+                os.replace(tmp, path)
+                if args.claim:
+                    try:
+                        os.remove(f"{out}/claims/{i:05d}")
+                    except OSError:
+                        pass
+                done += 1
+                progress += 1
+                print(f"[worker {args.worker}] design {i}: {time.time() - t0:.0f} s (u only), done {done}", flush=True)
                 continue
             if np.abs(s["dS"]).max() > 6e4:
                 print(f"[worker {args.worker}] design {i}: |dS| {np.abs(s['dS']).max():.3g} overflows float16 -- skipped", flush=True)

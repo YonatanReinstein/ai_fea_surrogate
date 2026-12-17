@@ -126,8 +126,16 @@ class DesignDataset(torch.utils.data.Dataset):
     def __getitem__(self, i):
         keys = ["t", "coords", "S", "ks", "dks"] + (["dS"] if self.with_ds else []) \
             + (["U", "F", "Dt_node", "Dt_tile", "Dt_v"] if self.with_u else [])
+        u_root = getattr(self.static, "u_root", None)
+        main_keys = [k for k in keys if not (u_root and k in ("U", "F", "Dt_node", "Dt_tile", "Dt_v"))]
         with np.load(design_path(self.static.root, self.ids[i])) as z:
-            z = {k: z[k] for k in keys}
+            z = {k: z[k] for k in main_keys if k in z.files or k not in ("Dt_node", "Dt_tile", "Dt_v")}
+        if u_root and self.with_u:                  # displacement add-on (builder --u_only), same design ids
+            with np.load(design_path(u_root, self.ids[i])) as zu:
+                z.update(U=zu["U"], F=zu["F"])
+        for k, shape, dt in (("Dt_node", (0,), np.int32), ("Dt_tile", (0,), np.int16), ("Dt_v", (0, 3), np.float32)):
+            if self.with_u and k not in z:          # dX/dt: only --predict_u uses it
+                z[k] = np.zeros(shape, dt)
         coords = z["coords"].astype(np.float64)
         out = dict(id=self.ids[i], t=torch.as_tensor(z["t"], dtype=torch.float32),
                    load_w=torch.as_tensor(np.stack([self.static.load_weights(coords, r) for r in self.static.rows]),

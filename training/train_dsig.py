@@ -599,7 +599,7 @@ def design_batches(loader, B):
 def compute_stats(static, ids, rng, u_mode=False):
     ys, ts, lws, us = [], [], [], []
     for i in rng.sample(ids, min(40, len(ids))):
-        z = np.load(design_path(static.root, i))
+        z = np.load(design_path(getattr(static, "u_root", None) or static.root, i))
         ys.append(torch.as_tensor(z["S"][:, ::3]).reshape(-1, 6).double())
         if u_mode:
             us.append(torch.as_tensor(z["U"][:, ::3]).reshape(-1, 3).double())
@@ -803,6 +803,7 @@ def main():
     p.add_argument("--eq_weight", type=float, default=0.0, help="--predict_u: weight of the equilibrium residual")
     p.add_argument("--eq_labeled", type=int, default=1, help="--eq_weight: also on the labeled cases")
     p.add_argument("--unlabeled_data", default="", help="--eq_weight / --cons_weight: dir of --mesh_only designs")
+    p.add_argument("--u_data", default="", help="--mixed/--predict_u: dir of a --u_only displacement add-on for --data")
     p.add_argument("--mixed", type=int, default=0, help="mixed formulation: integration-point stress + u heads (see top)")
     p.add_argument("--gauss_weight", type=float, default=1.0, help="--mixed: weight of the integration-point stress term (added to the nodal-S term)")
     p.add_argument("--cons_weight", type=float, default=0.0, help="--mixed: weight of the sigma ~ D B u consistency")
@@ -843,6 +844,8 @@ def main():
           flush=True)
 
     static = DsigStatic(args.data)
+    if args.u_data:
+        static.u_root = args.u_data
     stats_path = os.path.join(args.run_dir, "stats.pt")
     if os.path.exists(stats_path):
         st = torch.load(stats_path)
