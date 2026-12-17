@@ -932,6 +932,7 @@ def main():
     if args.val2_data:
         s2 = copy.copy(static)
         s2.root = args.val2_data                        # same mesh and reference coords, other designs
+        s2.u_root = None                                # a --save_u set carries its own U
         val2_loader = mk_loader(DesignDataset(s2, available_designs(args.val2_data), with_u=wu), False, 3)
     unl = None
     if (args.eq_weight > 0 or args.cons_weight > 0) and args.unlabeled_data:
