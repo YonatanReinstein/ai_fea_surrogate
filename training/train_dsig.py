@@ -804,6 +804,7 @@ def main():
     p.add_argument("--eq_labeled", type=int, default=1, help="--eq_weight: also on the labeled cases")
     p.add_argument("--unlabeled_data", default="", help="--eq_weight / --cons_weight: dir of --mesh_only designs")
     p.add_argument("--mixed", type=int, default=0, help="mixed formulation: integration-point stress + u heads (see top)")
+    p.add_argument("--gauss_weight", type=float, default=1.0, help="--mixed: weight of the integration-point stress term (added to the nodal-S term)")
     p.add_argument("--cons_weight", type=float, default=0.0, help="--mixed: weight of the sigma ~ D B u consistency")
     p.add_argument("--unlabeled_per_step", type=int, default=4)
     p.add_argument("--val2_data", default="",
@@ -1002,7 +1003,9 @@ def main():
             value = (((S_p - S_t) / st["s_std"]) ** 2).mean()
             if ex is not None and args.mixed:
                 sig_t = bt.gauss_label(X, ex["U"].to(dev))
-                value = (((sig_p - sig_t) / st["s_std"]) ** 2).mean()
+                # nodal S exactly as the stress-output model (the nodal value amplifies differences
+                # between integration points ~2.5x: integration-point supervision alone clips the peaks)
+                value = value + args.gauss_weight * (((sig_p - sig_t) / st["s_std"]) ** 2).mean()
                 value_u = (((u_p - ex["U"].to(dev)) / st["y_std"][48:]) ** 2).mean()
                 value = value + args.u_weight * value_u
                 run["u"] += float(value_u)
