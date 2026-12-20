@@ -51,7 +51,7 @@ class GridCNN(nn.Module):
     grid_cnn = True
 
     def __init__(self, node_in_dim, num_nodes, grid_shape, dims=(64, 128, 192, 192, 192), blocks=2, node_out_dim=6,
-                 use_checkpoint=False):
+                 use_checkpoint=False, ms_levels=0):
         super().__init__()
         assert not use_checkpoint, "use_checkpoint is not wired for grid_cnn"
         self.grid_shape = tuple(grid_shape)
@@ -75,6 +75,21 @@ class GridCNN(nn.Module):
         self.dec = nn.ModuleList([nn.ModuleList([_Res(dims[l], shapes[l]) for _ in range(blocks)]) for l in range(L - 1)])
         self.out_norm = MaskedGroupNorm(dims[0])
         self.head = MLP([dims[0], dims[0], node_out_dim], norm=None, act="gelu")
+        # ms_levels > 0 (utils/multiscale_u.py): also 12 displacement coefficients at every coarse point of
+        # levels 1..ms_levels; levels past the U-Net's own come from further strided convs of the bottleneck
+        self.ms_levels = ms_levels
+        if ms_levels:
+            assert ms_levels >= L - 1
+            self.ms_down, self.ms_head = nn.ModuleList(), nn.ModuleList()
+            for l in range(L, ms_levels + 1):
+                s = tuple(2 if d > 1 else 1 for d in shapes[-1])
+                self.ms_down.append(nn.Conv3d(dims[-1], dims[-1], stride=s, **_kernel(shapes[-1])))
+                shapes.append(tuple((d - 1) // x + 1 for d, x in zip(shapes[-1], s)))
+            for l in range(1, ms_levels + 1):
+                d = dims[min(l, L - 1)]
+                self.ms_head.append(nn.Sequential(nn.Conv3d(d, d, 1), nn.GELU(), nn.Conv3d(d, 12, 1)))
+                for q in self.ms_head[-1][-1].parameters():      # start from the mean displacement: random
+                    nn.init.zeros_(q)                            # coefficients give 20x stress errors
 
     def set_grid(self, index):
         """index (N,3) grid point of every node. A coarse point is solid when the
@@ -107,10 +122,19 @@ class GridCNN(nn.Module):
             if l < len(self.down):
                 skips.append(G)
                 G = self.down[l](F.gelu(self.down_norm[l](G, masks[l]))) * masks[l + 1]
+        feats = {len(self.down): G}
+        h = G
+        for k, d in enumerate(self.ms_down if self.ms_levels else ()):
+            h = F.gelu(d(h))
+            feats[len(self.enc) + k] = h
         for l in reversed(range(len(self.down))):
             up = F.interpolate(self.up_proj[l](G), size=self.shapes[l], mode="trilinear", align_corners=False)
             G = skips[l] + up * masks[l]
             for b in self.dec[l]:
                 G = b(G, masks[l])
+            feats[l] = G
         h = self.out_norm(G, masks[0]).flatten(2)[:, :, self.node_point].transpose(1, 2)
-        return self.head(h.reshape(B * N, C)).view(B, N, -1)
+        out = self.head(h.reshape(B * N, C)).view(B, N, -1)
+        if not self.ms_levels:
+            return out
+        return out, [self.ms_head[l - 1](feats[l]).flatten(2).transpose(1, 2) for l in range(1, self.ms_levels + 1)]

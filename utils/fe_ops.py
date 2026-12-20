@@ -53,6 +53,7 @@ class FEOps:
         self.conn = torch.as_tensor(np.asarray(conn), dtype=torch.long)          # (M,8)
         self.N = int(self.conn.max()) + 1
         self.anchored = torch.as_tensor(np.asarray(anchored), dtype=torch.bool)  # (N,)
+        self.E, self.nu = E, nu
         self.D = _elastic(E, nu).double()
         self.G2N = gauss_to_node().double()
         self.incompatible = incompatible
