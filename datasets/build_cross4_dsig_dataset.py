@@ -176,7 +176,7 @@ def compact_view(s, dS, n_dirs, seed):
     return dict(V=V, dSv=dSv.astype(np.float16 if np.abs(dSv).max() < 6e4 else np.float32))
 
 
-def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True, ks_skip=0.0):
+def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True, ks_skip=0.0, lean=False):
     """Returns (sample, shared) as described in the module docstring, values
     in float64 (the caller casts)."""
     from core.IritModel import IritCModel
@@ -222,6 +222,7 @@ def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True, ks_skip=0
 
     coords = sa.X.detach().numpy()
     pad_t = float(os.environ.get("CROSS4_PAD_THICKNESS") or 0.1)
+    pad_t *= getattr(bc, "TILE_LENGTH", 1.0)              # the CAD's pad is in tile units (tile length 1 on 11x11)
     pad = coords[:, 2] <= pad_t + 1e-6 if pad_t > 0 else np.zeros(N, bool)
     keep = torch.as_tensor(~pad)
     rho = rho_mpa
@@ -285,9 +286,11 @@ def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True, ks_skip=0
             np.add.at(dS_part[c, j], blk.reshape(-1), dsn[c].reshape(-1, 6))
     tm["jvp loop"] = time.time() - _t; _t = time.time()
     dQ = sa._lu.solve(sa.T.T @ R)                                         # one multi-RHS solve
+    del R
     dU = np.asarray(sa.T @ dQ)                                            # (3N, C*K)
+    del dQ
     tm["multi-RHS solve"] = time.time() - _t; _t = time.time()
-    dS = np.empty((C, K, N, 6))
+    dS = dS_part if lean else np.empty((C, K, N, 6))                      # lean: overwrite, no second copy
     for c in range(C):
         dUc = dU[:, c * K:(c + 1) * K].T.reshape(K, N, 3)
         dS[c] = batched_nodal_stress(sa, dUc).numpy() + dS_part[c] / cnt[None, :, None]
@@ -300,6 +303,8 @@ def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True, ks_skip=0
     # displacement view of the same solve (not saved by main): u, du/dt and the
     # part of dS/dt from the mesh moving at fixed u -- dS = R du + _dS_geo
     out["_U"] = Uc
+    if lean:                                 # large grids: leave out the two dS-sized extras
+        return out, shared
     out["_dU"] = dU.T.reshape(C, K, N, 3)
     out["_dS_geo"] = dS_part / cnt[None, None, :, None] / 1e6
     return out, shared
