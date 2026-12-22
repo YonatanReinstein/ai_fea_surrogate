@@ -36,5 +36,5 @@ unset FEA_MESH_RES CROSS4_LEG_RULE FEA_LOAD_ROW CROSS4_FIXED_END_RADIUS TOPOPT_K
 OUT=${OUT:-data/cross4_11x11/dataset_dsig_2500_tmin003}
 python -u -m datasets.build_cross4_dsig_dataset --output_dir "$OUT" --num_designs 2500 --seed 42 --t_min "${T_MIN:-0.03}" \
     --claim --worker "${SLURM_ARRAY_TASK_ID:-0}" --max_gb 740 --min_free_gb 50 --mesh_workers "${MESH_WORKERS:-2}" ${IDS:+--ids "$IDS"} \
-    ${SAVE_U:+--save_u --du_dtype float32} ${DESIGNS_FILE:+--designs_file "$DESIGNS_FILE"} ${MESH_ONLY:+--mesh_only} ${U_ONLY:+--u_only}
+    ${SAVE_U:+--save_u --du_dtype float32} ${DESIGNS_FILE:+--designs_file "$DESIGNS_FILE"} ${MESH_ONLY:+--mesh_only} ${U_ONLY:+--u_only} ${BUILD_EXTRA:-}
 rm -rf "$IRIT_TMP"

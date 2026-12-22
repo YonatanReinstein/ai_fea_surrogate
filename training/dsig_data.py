@@ -39,6 +39,14 @@ def von_mises(S):
                       + 3.0 * (sxy ** 2 + sxz ** 2 + syz ** 2) + 1e-12)
 
 
+def load_vf(static, i):
+    """{vf_v (n,N,3), vf_e0 (n,K,6)} of design i (datasets/build_virtual_fields), or {}."""
+    if not getattr(static, "vf_root", None):
+        return {}
+    with np.load(os.path.join(static.vf_root, f"{i:05d}.npz")) as z:
+        return {"vf_v": torch.as_tensor(z["v"]), "vf_e0": torch.as_tensor(z["e0"])}
+
+
 class DsigStatic:
     """Design-independent arrays, built once from mesh.npz + config.json."""
 
@@ -132,7 +140,7 @@ class DesignDataset(torch.utils.data.Dataset):
             z = {k: z[k] for k in main_keys if k in z.files or k not in ("Dt_node", "Dt_tile", "Dt_v")}
         if u_root and self.with_u:                  # displacement add-on (builder --u_only), same design ids
             with np.load(design_path(u_root, self.ids[i])) as zu:
-                z.update(U=zu["U"], F=zu["F"])
+                z.update({k: zu[k] for k in ("U", "F", "Dt_node", "Dt_tile", "Dt_v") if k in zu.files})
         for k, shape, dt in (("Dt_node", (0,), np.int32), ("Dt_tile", (0,), np.int16), ("Dt_v", (0, 3), np.float32)):
             if self.with_u and k not in z:          # dX/dt: only --predict_u uses it
                 z[k] = np.zeros(shape, dt)
@@ -147,6 +155,7 @@ class DesignDataset(torch.utils.data.Dataset):
             out.update(coords=torch.as_tensor(z["coords"]), U=torch.as_tensor(z["U"]), F=torch.as_tensor(z["F"]),
                        Dt_node=torch.as_tensor(z["Dt_node"]).long(), Dt_tile=torch.as_tensor(z["Dt_tile"]).long(),
                        Dt_v=torch.as_tensor(z["Dt_v"]))
+            out.update(load_vf(self.static, self.ids[i]))
         return out
 
 
@@ -206,3 +215,27 @@ def mirror_case(t, load_w, S, dS, row, tmir, nmir, NY):
     lw2[nmir] = load_w
     dS2[:, nmir] = dS[tmir] * MIRROR_SIGN.to(dS.dtype)       # tile k of the mirror = tile tmir[k] here
     return t[tmir], lw2, S2, dS2, NY - 1 - row
+
+
+class CompactDataset(torch.utils.data.Dataset):
+    """Training copies written by the builder's --compact_dir: like a DesignDataset item with
+    with_u, but dS is replaced by dSv (C,m,N,6) = its products with the m directions V (m,K)."""
+
+    def __init__(self, static, root, ks_max=float("inf"), ids=None):
+        self.static, self.root = static, root
+        self.ids = list(ids) if ids is not None else [i for i, k in zip(available_designs(root), design_ks(root, available_designs(root)))
+                    if k.max() <= ks_max]
+
+    def __len__(self):
+        return len(self.ids)
+
+    def __getitem__(self, i):
+        with np.load(design_path(self.root, self.ids[i])) as z:
+            z = {k: z[k] for k in ("t", "coords", "S", "U", "F", "V", "dSv", "Dt_node", "Dt_tile", "Dt_v")}
+        c = z["coords"].astype(np.float64)
+        out = {k: torch.as_tensor(v) for k, v in z.items()}
+        out.update(id=self.ids[i], t=out["t"].float(), Dt_node=out["Dt_node"].long(), Dt_tile=out["Dt_tile"].long(),
+                   load_w=torch.as_tensor(np.stack([self.static.load_weights(c, r) for r in self.static.rows]),
+                                          dtype=torch.float32))
+        out.update(load_vf(self.static, self.ids[i]))
+        return out

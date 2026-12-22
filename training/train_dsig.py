@@ -48,7 +48,7 @@ no labels, the residual is their only loss).
 NOTE: --predict_u does not train (stress = differences of u: the network's
 element-scale error in u becomes a 15-20x stress error). Use --mixed.
 
---mixed (grid_cnn, a --save_u dataset): mixed formulation. Two heads on the same
+--mixed (grid_cnn or tile_tf, a --save_u dataset): mixed formulation. Two heads on the same
 network: the stress at every element's 8 integration points (8 x 6 channels per
 node, one per surrounding element -- each element is one grid cell, so every
 (node, octant) slot belongs to at most one element) and the displacement u.
@@ -62,12 +62,25 @@ on the labels) and --cons_weight x consistency |sigma - D B u| / |sigma| (the
 constitutive link to the u head, which adds compatibility); both on the labeled
 cases and on --unlabeled_data cases, saturated r/(1+r/2).
 
+--compat_weight (--mixed, with --vf): the second physical condition. A stress field comes
+from a displacement exactly when it does no work on any self-balanced stress field
+(utils/virtual_fields.py): linear in the stress head, 0 on the labels, nothing is
+differentiated. Equilibrium alone leaves the split between load paths open; this fixes it.
+Per case, --vf_per_step random precomputed fields.
+
+--ms_u 1 (with --predict_u or --mixed): the displacement is a sum over scales
+(utils/multiscale_u.py) instead of one free vector per node. 1% error in those
+coefficients costs ~10% in stress, 1% per-node error ~430%. --predict_u --ms_u:
+stress only from u (compatible + constitutive by construction), --gauss_weight and
+--eq_weight apply. --mixed --ms_u: the stress head, with --cons_weight now usable.
+
 --arch tile_tf: utils/tile_transformer.py -- one token per tile, a transformer
 across the tiles at the bottleneck of a conv U-Net; same node inputs as grid_cnn.
 """
 import argparse
 import collections
 import copy
+import itertools
 import json
 import os
 import random
@@ -76,13 +89,15 @@ import time
 import numpy as np
 import torch
 
-from training.dsig_data import (DsigStatic, DesignDataset, UnlabeledDataset, available_designs, design_ks,
+from training.dsig_data import (DsigStatic, DesignDataset, CompactDataset, UnlabeledDataset, available_designs, design_ks,
                                 design_path, mirror_case, mirror_maps)
 from utils.fe_ops import FEOps
+from utils import virtual_fields as vf
 from training.dsig_data import von_mises
 from utils.gnn_hierarchical_cnn import HierarchicalGNNCNN
 from utils.gnn_load_linear import LoadLinearGNNCNN
 from utils.grid_cnn import GridCNN
+from utils.multiscale_u import MultiscaleU
 from utils.structured_grid import grid_index
 from utils.tile_transformer import TileTransformer
 
@@ -138,7 +153,18 @@ class Batcher:
             t_node = tn @ self.grid().T.to(tn.dtype)
         x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), force[..., None], t_node[..., None]]
         pred = model(torch.cat([v.to(tn.dtype) for v in x], dim=2))
+        if getattr(model, "ms_levels", 0):
+            pred, coefs = pred
+            self._coefs = [c.float() * st[f"ms_std{l}"] + st[f"ms_mean{l}"] for l, c in enumerate(coefs)]
         return pred.float() * st["y_std"] + st["y_mean"]
+
+    def full_u(self, X, u0):
+        """Displacement of the last forward_grid: the per-node output u0, plus the coarse
+        levels at coordinates X when the model has them (--ms_u)."""
+        if getattr(self, "ms", None) is None:
+            return u0
+        with torch.autocast("cuda", enabled=False):
+            return u0.float() + self.ms(X.float(), self._coefs)
 
     # ---- displacement-output model (--predict_u) ----------------------------
     def enable_u(self, ops):
@@ -157,7 +183,7 @@ class Batcher:
 
     def stress_u(self, model, t, load_w, X):
         """(stress (B,N,6) MPa from the predicted displacement, u (B,N,3) mm)."""
-        u = self.forward_grid(model, t, load_w)
+        u = self.full_u(X, self.forward_grid(model, t, load_w))
         with torch.autocast("cuda", enabled=False):      # strain = small differences of u: full precision
             S = self.ops.nodal_stress(X.float(), u.float() / 1e3) / 1e6
         return S, u
@@ -184,12 +210,12 @@ class Batcher:
         k_of_p = [int(np.argmin(((_CORNER - np.sign(g)) ** 2).sum(1))) for g in _GP]   # gauss point -> nearest corner
         self.gidx = torch.as_tensor(slot[:, k_of_p], device=self.dev)        # (M,8)
 
-    def forward_mixed(self, model, t, load_w):
+    def forward_mixed(self, model, t, load_w, X):
         """(integration-point stress (B,M,8,6) MPa, u (B,N,3) mm)."""
         o = self.forward_grid(model, t, load_w)                               # (B,N,51), physical units
         B, N = o.shape[:2]
         sig = o[..., :48].reshape(B, N * 8, 6)[:, self.gidx.reshape(-1)].reshape(B, -1, 8, 6)
-        return sig, o[..., 48:]
+        return sig, self.full_u(X, o[..., 48:])
 
     def nodal_S(self, sig):
         with torch.autocast("cuda", enabled=False):
@@ -212,6 +238,21 @@ class Batcher:
             su = self.ops.gauss_stress(X.float(), u.float() / 1e3)[0] / 1e6
         return (sig.float() - su).flatten(1).norm(dim=1) / sig.detach().float().flatten(1).norm(dim=1).clamp_min(1e-12)
 
+    def compat_rel(self, X, sig, ref, v, e0):
+        """(B,) compatibility residual of sig (B,M,8,6) MPa: rms work on the self-balanced unit
+        fields (v (B,n,N,3), e0 (B,n,K,6)) over the label's energy norm, x sqrt(60): about 60
+        tile-level modes share a typical error, so 0.1 here ~ 10% of the stress is incompatible."""
+        et = torch.as_tensor(self.s.elem_tile, device=sig.device)
+        out = []
+        with torch.autocast("cuda", enabled=False):
+            for b in range(len(sig)):
+                with torch.no_grad():
+                    Xb = X[b].float()
+                    geo = self.ops._elements(Xb)
+                    T = vf.tau(self.ops, Xb, v[b].float(), e0[b].float(), et, geo)
+                out.append(60 ** 0.5 * vf.compat_rel(self.ops, geo, sig[b].float() * 1e6, T, ref[b].float() * 1e6))
+        return torch.stack(out)
+
     def case_metrics(self):
         """Extra per-case validation metrics of the last forward_case (lists)."""
         if getattr(self, "mixed", False):
@@ -220,7 +261,11 @@ class Batcher:
                 r_, _ = self.ops.residual_flow_sig(X.float(), sig.float() * 1e6, F.float())
                 _, fl_t = self.ops.residual_flow_sig(X.float(), sig_t.float() * 1e6, F.float())
             eq_lab = r_.flatten(1).norm(dim=1) / (fl_t.norm(dim=1) + F.float().flatten(1).norm(dim=1))
-            return {"eq_rel": self.eq_rel_sig(X, sig, F).tolist(), "eq_lab_rel": eq_lab.tolist(),
+            vfm = {}
+            if self._vf is not None:
+                C = len(sig)
+                vfm = {"compat_rel": self.compat_rel(X, sig, sig_t, *(a[None].expand(C, *a.shape) for a in self._vf)).tolist()}
+            return {**vfm, "eq_rel": self.eq_rel_sig(X, sig, F).tolist(), "eq_lab_rel": eq_lab.tolist(),
                     "cons_rel": self.cons_rel(X, sig, u).tolist(),
                     "u_rel": ((u - U).flatten(1).norm(dim=1) / U.flatten(1).norm(dim=1)).tolist(),
                     "gauss_rel": ((sig - sig_t).flatten(1).norm(dim=1) / sig_t.flatten(1).norm(dim=1)).tolist()}
@@ -235,8 +280,9 @@ class Batcher:
         C, dev = t.size(0), self.dev
         if getattr(self, "mixed", False):
             X0 = d["coords"].to(dev).float()[None].expand(C, -1, -1)
-            sig, u = self.forward_mixed(model, t, lw)
+            sig, u = self.forward_mixed(model, t, lw, X0)
             U = d["U"].to(dev).float()
+            self._vf = (d["vf_v"].to(dev), d["vf_e0"].to(dev)) if "vf_v" in d else None
             self._last = (X0, sig.detach(), u.detach(), d["F"].to(dev).float(), U, self.gauss_label(X0, U))
             return self.nodal_S(sig)
         if not getattr(self, "u_mode", False):
@@ -422,8 +468,9 @@ class RollbackGuard:
     2x the healthy median are kept out of that history, so a slow drift cannot
     raise its own threshold."""
 
-    def __init__(self, k, every=1000, window=200, hist=2000, min_hist=1000):
+    def __init__(self, k, every=1000, window=200, hist=2000, min_hist=1000, robust=False):
         self.k, self.every = k, every
+        self.level = np.median if robust else np.mean      # of the recent window: the median ignores isolated spikes
         self.recent = collections.deque(maxlen=window)
         self.hist = collections.deque(maxlen=hist)
         self.min_hist = min_hist
@@ -446,7 +493,7 @@ class RollbackGuard:
         if base is None or gnorm < 2 * base:
             self.hist.append(gnorm)
         return (base is not None and len(self.recent) == self.recent.maxlen and self.snaps
-                and float(np.mean(self.recent)) > self.k * base)
+                and float(self.level(self.recent)) > self.k * base)
 
     def restore(self, model, opt):
         step0, msd, osd = self.snaps[0]
@@ -538,7 +585,7 @@ def case_batches(loader, rows, B, pool_size, rng, mirror=None):
         yield pack(cases)
 
 
-def u_case_batches(loader, rows, B, pool_size, rng):
+def u_case_batches(loader, rows, B, pool_size, rng, n_vf=0):
     """case_batches (mixed-design pool) for --predict_u: the same 5 items plus a dict
     of the displacement view per case (X0 coords, U, F, and the sparse dX/dt)."""
     C = len(rows)
@@ -547,8 +594,12 @@ def u_case_batches(loader, rows, B, pool_size, rng):
         st_ = lambda f: torch.stack([f(d, c) for d, c in cases])
         ex = dict(X0=st_(lambda d, c: d["coords"]), U=st_(lambda d, c: d["U"][c]), F=st_(lambda d, c: d["F"][c]),
                   Dt=[(d["Dt_node"], d["Dt_tile"], d["Dt_v"]) for d, c in cases])
+        if n_vf and "vf_v" in cases[0][0]:
+            ks = [rng.sample(range(len(d["vf_v"])), n_vf) for d, c in cases]
+            ex["vf"] = tuple(torch.stack([d[q][k] for (d, c), k in zip(cases, ks)]) for q in ("vf_v", "vf_e0"))
         return (st_(lambda d, c: d["t"]), st_(lambda d, c: d["load_w"][c]), st_(lambda d, c: d["S"][c]),
-                st_(lambda d, c: d["dS"][c]), [rows[c] for d, c in cases], ex)
+                [(d["dSv"][c], d["V"]) if "dSv" in d else (d["dS"][c], None) for d, c in cases],
+                [rows[c] for d, c in cases], ex)
     it = iter(loader)
     pool = []
 
@@ -567,6 +618,27 @@ def u_case_batches(loader, rows, B, pool_size, rng):
         pool[:] = [e for e in pool if e[1]]
         refill()
         yield pack(cases)
+
+
+def label_directions(dS, n, K, dev):
+    """n random directions per case and the labels' derivative along them: [(v (B,K), Jt (B,N,6))].
+    dS: per case (dS (K,N,6), None), or (dSv (m,N,6), V (m,K)) from a compact file -- then v is
+    a random unit-variance mix of the rows of V, whose label is the same mix of dSv."""
+    out = []
+    on = [(a.to(dev, non_blocking=True).float(), None if V is None else V.to(dev)) for a, V in dS]
+    for _ in range(n):
+        v, J = [], []
+        for a, V in on:
+            w = torch.randn(len(a), device=dev) / (1.0 if V is None else len(a) ** 0.5)
+            v.append(w if V is None else w @ V)
+            J.append(torch.einsum("k,knc->nc", w, a))
+        out.append((torch.stack(v), torch.stack(J)))
+    return out
+
+
+def endless(make):
+    while True:
+        yield from make()
 
 
 def unlabeled_batches(loader, n, rng):
@@ -619,6 +691,28 @@ def compute_stats(static, ids, rng, u_mode=False):
             "lw_scale": torch.tensor(float(np.mean(np.concatenate(lws)))),
             "ref_mean": ref.mean(0).float(), "ref_std": ref.std(0).float(),
             "edge_mean": e.mean(0).float(), "edge_std": e.std(0).clamp_min(1e-12).float()}
+
+
+def ms_stats(static, ms, ids, dev, n=24):
+    """Mean / std of the multiscale coefficients per level and of the per-node
+    remainder, from the labels of n training designs (4 rows each)."""
+    acc, rem = [[] for _ in range(ms.L)], []
+    for i in ids[:: max(1, len(ids) // n)][:n]:
+        with np.load(design_path(getattr(static, "u_root", None) or static.root, i)) as z:
+            X, U = (torch.as_tensor(z[k], dtype=torch.float64, device=dev) for k in ("coords", "U"))
+        c, r = ms.decompose(X, U[::3])
+        for l in range(ms.L):
+            acc[l].append(c[l].flatten(0, 1)); rem.append(r.flatten(0, 1))
+    out = {}
+    for l in range(ms.L):
+        a = torch.cat(acc[l])
+        m, sd = a.mean(0), a.std(0)
+        # one scale for a, one for G: a near-zero component (out of plane) must not get a tiny scale
+        sd = torch.cat([sd[:3].clamp_min(0.1 * sd[:3].max()), sd[3:].clamp_min(0.1 * sd[3:].max())])
+        out[f"ms_mean{l}"], out[f"ms_std{l}"] = m.float().cpu(), sd.float().cpu()
+    sd = torch.cat(rem).std(0)
+    out["ms_rem_std"] = sd.clamp_min(0.1 * sd.max()).float().cpu()
+    return out
 
 
 def control_directions(static, ids):
@@ -727,7 +821,9 @@ def fmt_val(v):
             + (f" | u rel {g('u_rel_median'):.4f} equilibrium rel {g('eq_rel_median'):.4f} (p90 {g('eq_rel_p90'):.4f})"
                if part == "single" and f"{part}/eq_rel_median" in v else "")
             + (f" eq/label-flow {g('eq_lab_rel_median'):.4f} consistency rel {g('cons_rel_median'):.4f} gauss-stress rel {g('gauss_rel_median'):.4f}"
-               if part == "single" and f"{part}/cons_rel_median" in v else ""))
+               if part == "single" and f"{part}/cons_rel_median" in v else "")
+            + (f" compat rel {g('compat_rel_median'):.4f} (p90 {g('compat_rel_p90'):.4f})"
+               if part == "single" and f"{part}/compat_rel_median" in v else ""))
     return "\n".join(lines)
 
 
@@ -785,6 +881,9 @@ def main():
     p.add_argument("--rollback_k", type=float, default=0.0,
                    help="roll back when the 200-step mean pre-clip grad norm exceeds k x its healthy median: "
                         "restore the snapshot from 2-3k steps earlier and halve the lr (0 = off); see RollbackGuard")
+    p.add_argument("--guard_robust", type=int, default=0,
+                   help="--rollback_k: judge by the median (not mean) of the recent grad norms, and skip the plateau lr cut "
+                        "in the epoch of a rollback")
     p.add_argument("--case_clip", type=float, default=0.0,
                    help="--case_batching: smoothly cap each case's gradient at k x the running median of "
                         "per-case gradient norms before averaging the batch (0 = off); see case_clipped_backward")
@@ -807,6 +906,16 @@ def main():
     p.add_argument("--mixed", type=int, default=0, help="mixed formulation: integration-point stress + u heads (see top)")
     p.add_argument("--gauss_weight", type=float, default=1.0, help="--mixed: weight of the integration-point stress term (added to the nodal-S term)")
     p.add_argument("--cons_weight", type=float, default=0.0, help="--mixed: weight of the sigma ~ D B u consistency")
+    p.add_argument("--ms_u", type=int, default=0, help="--predict_u/--mixed: displacement as a sum over scales (see top)")
+    p.add_argument("--ms_levels", type=int, default=7, help="--ms_u: coarse levels (stride 2^l)")
+    p.add_argument("--vf", default="", help="dir of datasets/build_virtual_fields files")
+    p.add_argument("--compat_weight", type=float, default=0.0, help="--mixed: weight of the compatibility loss (see top)")
+    p.add_argument("--phys_ramp", type=int, default=0, help="--mixed: physics weights grow linearly from 0 over this many steps")
+    p.add_argument("--vf_per_step", type=int, default=8, help="self-balanced fields per case and step")
+    p.add_argument("--val_full", default="", help="--data is a compact set (builder --compact_dir); this dir holds full files of validation designs")
+    p.add_argument("--extra_data", default="", help="more training designs: a builder --compact_dir")
+    p.add_argument("--extra_only", type=int, default=0, help="train on --extra_data alone")
+    p.add_argument("--epoch_steps", type=int, default=0, help="steps per epoch (schedule and validation) instead of one data pass")
     p.add_argument("--unlabeled_per_step", type=int, default=4)
     p.add_argument("--val2_data", default="",
                    help="second validation set (same mesh), every design, validated every epoch as val2")
@@ -846,6 +955,8 @@ def main():
     static = DsigStatic(args.data)
     if args.u_data:
         static.u_root = args.u_data
+    static.vf_root = args.vf or None
+    assert args.compat_weight == 0 or (args.mixed and args.vf), "--compat_weight needs --mixed and --vf"
     stats_path = os.path.join(args.run_dir, "stats.pt")
     if os.path.exists(stats_path):
         st = torch.load(stats_path)
@@ -853,11 +964,26 @@ def main():
         st = compute_stats(static, train_ids, rng, u_mode="mixed" if args.mixed else bool(args.predict_u))
         st["ctrl"] = control_directions(static, train_ids)
         torch.save(st, stats_path)
+    ms = None
+    if args.ms_u:
+        assert args.arch == "grid_cnn" and (args.predict_u or args.mixed)
+        I_, sh_ = grid_index(static.elements, static.ref_coords)
+        ms = MultiscaleU(I_, sh_, [(2 ** l if sh_[0] > 1 else 1, 2 ** l, 2 ** l) for l in range(1, args.ms_levels + 1)]).to(dev)
+        if "ms_rem_std" not in st:
+            st.update(ms_stats(static, ms, train_ids, dev))
+            st["u_std"] = st["y_std"][-3:].clone()
+            st["y_std"][-3:], st["y_mean"][-3:] = st["ms_rem_std"], 0.0      # the per-node output is only the remainder
+            torch.save(st, stats_path)
+            print("[ms] coefficient std (a, G) per level: " + ", ".join(
+                f"{float(st[f'ms_std{l}'][:3].max()):.3g}/{float(st[f'ms_std{l}'][3:].max()):.3g}" for l in range(ms.L))
+                + f"; per-node {float(st['ms_rem_std'].max()):.3g} mm, u {float(st['u_std'].max()):.3g} mm", flush=True)
+    st.setdefault("u_std", st["y_std"][-3:].clone())
     ctrl = st.pop("ctrl")
     st = {k: v.to(dev) for k, v in st.items()}
     bt = Batcher(static, st, dev)
+    bt.ms = ms
     if args.mixed:
-        assert args.arch == "grid_cnn" and args.mirror_aug == 0 and args.case_clip == 0 and not args.predict_u
+        assert args.arch in ("grid_cnn", "tile_tf") and args.mirror_aug == 0 and args.case_clip == 0 and not args.predict_u
         mp = json.load(open("data/cross4_11x11/CAD_model/material_properties.json"))
         bt.enable_mixed(FEOps(static.elements, static.anchored, mp["young_modulus"], mp["poisson_ratio"]).to(dev))
     if args.predict_u:
@@ -877,7 +1003,8 @@ def main():
         index, shape = grid_index(static.elements, static.ref_coords)
         model_kwargs = dict(arch="grid_cnn", node_in_dim=6, num_nodes=static.N,
                             grid_shape=shape, dims=tuple(int(d) for d in args.grid_dims.split(",")),
-                            blocks=args.grid_blocks, node_out_dim=51 if args.mixed else 3 if args.predict_u else 6)
+                            blocks=args.grid_blocks, node_out_dim=51 if args.mixed else 3 if args.predict_u else 6,
+                            ms_levels=args.ms_levels if args.ms_u else 0)
     elif args.arch == "tile_tf":
         index, shape = grid_index(static.elements, static.ref_coords)
         ext = [np.ptp(index[np.unique(static.elements[static.elem_tile == k])], axis=0) + 1 for k in range(static.K)]
@@ -886,7 +1013,7 @@ def main():
                             box=tuple(int(x) for x in np.max(ext, axis=0)), stem_dim=tdims[0], tile_dims=tdims,
                             d_model=args.tf_dim, depth=args.tf_depth, heads=args.tf_heads, qk_norm=args.tf_qknorm,
                             stem_blocks=args.grid_blocks, tile_blocks=args.grid_blocks, dec_blocks=args.grid_blocks,
-                            node_out_dim=6)
+                            node_out_dim=51 if args.mixed else 6)
     else:
         model_kwargs = dict(node_in_dim=6, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,
@@ -926,8 +1053,23 @@ def main():
         ds, batch_size=1, shuffle=shuffle, num_workers=workers, collate_fn=lambda x: x[0],
         persistent_workers=True, prefetch_factor=2)
     wu = bool(args.predict_u or args.mixed)
-    train_loader = mk_loader(DesignDataset(static, train_ids, with_u=wu), True, args.workers)
-    val_loader = mk_loader(DesignDataset(static, val_ids[:args.val_max_designs], with_u=wu), False, 3)
+    train_set = CompactDataset(static, args.data, ids=train_ids) if args.val_full else DesignDataset(static, train_ids, with_u=wu)
+    if args.extra_data:
+        assert wu, "--extra_data needs --mixed or --predict_u"
+        extra = CompactDataset(static, args.extra_data, args.ks_max_mpa)
+        print(f"[data] + {len(extra)} designs from {args.extra_data}", flush=True)
+        train_set = extra if args.extra_only else torch.utils.data.ConcatDataset([train_set, extra])
+    train_loader = mk_loader(train_set, True, args.workers)
+    vs, vids = static, val_ids[:args.val_max_designs]
+    if args.val_full:                                   # compact training data: validation needs the whole dS/dt
+        assert wu, "--val_full (compact --data) needs --mixed or --predict_u"
+        vs = copy.copy(static)
+        vs.root, vs.u_root = args.val_full, None
+        have = set(available_designs(args.val_full))
+        assert not have & set(train_ids), "validation designs in the training split"
+        vids = [i for i in val_ids if i in have][:args.val_max_designs]
+        print(f"[data] compact training data; validating on {len(vids)} full designs from {args.val_full}", flush=True)
+    val_loader = mk_loader(DesignDataset(vs, vids, with_u=wu), False, 3)
     val2_loader = None
     if args.val2_data:
         s2 = copy.copy(static)
@@ -969,18 +1111,25 @@ def main():
 
     mirror = (args.mirror_aug, *mirror_maps(static), static.NY) if args.mirror_aug > 0 else None
     assert args.case_clip == 0 or args.case_batching or args.arch != "load_linear", "--case_clip needs case batches"
-    guard = RollbackGuard(args.rollback_k) if args.rollback_k > 0 else None
+    rolled = False
+    guard = RollbackGuard(args.rollback_k, robust=bool(args.guard_robust)) if args.rollback_k > 0 else None
     case_hist = collections.deque(maxlen=400)          # ~100 steps of per-case gradient norms
     model.train()
+    stream = None
+    if args.epoch_steps:
+        assert wu
+        stream = endless(lambda: u_case_batches(train_loader, rows, args.graphs_per_step, args.mix_pool, rng, args.vf_per_step))
     for epoch in range(start_epoch, args.epochs):
         t_ep, ep_loss, ep_n, t_log = time.time(), 0.0, 0, time.time()
         run = {"loss": 0.0, "value": 0.0, "sob": 0.0, "r": 0.0, "gnorm": 0.0, "gmax": 0.0, "cmed": 0.0, "capped": 0.0,
-               "u": 0.0, "eq": 0.0, "eq_unl": 0.0, "cons": 0.0, "cons_unl": 0.0, "n": 0}
+               "u": 0.0, "eq": 0.0, "eq_unl": 0.0, "cons": 0.0, "cons_unl": 0.0, "compat": 0.0, "n": 0}
         if args.arch == "load_linear" and not args.case_batching:
             batches = ((t_b, lw_b, S_b, dS_b, None) for t_b, lw_b, S_b, dS_b in
                        design_batches(train_loader, args.designs_per_step))
+        elif stream is not None:
+            batches = itertools.islice(stream, args.epoch_steps)
         elif args.predict_u or args.mixed:
-            batches = u_case_batches(train_loader, rows, args.graphs_per_step, args.mix_pool, rng)
+            batches = u_case_batches(train_loader, rows, args.graphs_per_step, args.mix_pool, rng, args.vf_per_step)
         else:
             batches = case_batches(train_loader, rows, args.graphs_per_step, args.mix_pool, rng, mirror)
         if not (args.predict_u or args.mixed):
@@ -996,7 +1145,7 @@ def main():
                 lw = lw_b.to(dev, non_blocking=True)
                 if ex is not None and args.mixed:
                     X = ex["X0"].to(dev).float()
-                    sig_p, u_p = bt.forward_mixed(model, t, lw)
+                    sig_p, u_p = bt.forward_mixed(model, t, lw, X)
                     S_p = bt.nodal_S(sig_p)
                 elif ex is not None:
                     X = bt.geom(ex["X0"].to(dev), t_b.to(dev), t,
@@ -1010,7 +1159,7 @@ def main():
                 # nodal S exactly as the stress-output model (the nodal value amplifies differences
                 # between integration points ~2.5x: integration-point supervision alone clips the peaks)
                 value = value + args.gauss_weight * (((sig_p - sig_t) / st["s_std"]) ** 2).mean()
-                value_u = (((u_p - ex["U"].to(dev)) / st["y_std"][48:]) ** 2).mean()
+                value_u = (((u_p - ex["U"].to(dev)) / st["u_std"]) ** 2).mean()
                 value = value + args.u_weight * value_u
                 run["u"] += float(value_u)
                 sat = lambda r_: (r_ / (1 + r_ / 2)).mean()
@@ -1022,9 +1171,12 @@ def main():
                 if args.eq_labeled and args.cons_weight > 0:
                     r_c = bt.cons_rel(X, sig_p, u_p)
                     phys.append(args.cons_weight * sat(r_c)); run["cons"] += float(r_c.detach().mean())
+                if args.compat_weight > 0:
+                    r_k = bt.compat_rel(X, sig_p, sig_t, *(a.to(dev) for a in ex["vf"]))
+                    phys.append(args.compat_weight * sat(r_k)); run["compat"] += float(r_k.detach().mean())
                 if unl is not None:
                     tu, lwu, Xu, Fu = (x.to(dev, non_blocking=True) for x in next(unl))
-                    sig_u, u_u = bt.forward_mixed(model, tu, lwu)
+                    sig_u, u_u = bt.forward_mixed(model, tu, lwu, Xu)
                     if args.eq_weight > 0:
                         r_un = bt.eq_rel_sig(Xu, sig_u, Fu)
                         phys.append(args.eq_weight * sat(r_un)); run["eq_unl"] += float(r_un.detach().mean())
@@ -1032,13 +1184,18 @@ def main():
                         r_cu = bt.cons_rel(Xu, sig_u, u_u)
                         phys.append(args.cons_weight * sat(r_cu)); run["cons_unl"] += float(r_cu.detach().mean())
                 if phys:
-                    value = value + sum(phys) / (2 if args.eq_labeled and unl is not None else 1)
+                    ramp = min(1.0, (step + 1) / args.phys_ramp) if args.phys_ramp else 1.0
+                    value = value + ramp * sum(phys) / (2 if args.eq_labeled and unl is not None else 1)
             elif ex is not None:
                 if args.s_loss == "rel":
                     r_s = rel_err(S_p, S_t, args.sob_node_power)
                     value = (r_s / (1 + r_s / 2)).mean()
+                if args.ms_u and args.gauss_weight > 0:
+                    with torch.autocast("cuda", enabled=False):
+                        sig_p = bt.ops.gauss_stress(X.float(), u_p.float() / 1e3)[0] / 1e6
+                    value = value + args.gauss_weight * (((sig_p - bt.gauss_label(X.detach(), ex["U"].to(dev))) / st["s_std"]) ** 2).mean()
                 value = args.s_weight * value
-                value_u = (((u_p - ex["U"].to(dev)) / st["y_std"]) ** 2).mean()
+                value_u = (((u_p - ex["U"].to(dev)) / st["u_std"]) ** 2).mean()
                 value = value + args.u_weight * value_u
                 run["u"] += float(value_u)
                 if args.eq_weight > 0:
@@ -1050,7 +1207,7 @@ def main():
                     if unl is not None:
                         tu, lwu, Xu, Fu = (x.to(dev, non_blocking=True) for x in next(unl))
                         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(args.amp)):
-                            uu = bt.forward_grid(model, tu, lwu)
+                            uu = bt.full_u(Xu, bt.forward_grid(model, tu, lwu))
                         r_un = bt.eq_rel(Xu, uu, Fu)
                         terms.append((r_un / (1 + r_un / 2)).mean())
                         run["eq_unl"] += float(r_un.detach().mean())
@@ -1058,10 +1215,16 @@ def main():
             loss, sob, rmean = value, torch.zeros((), device=dev), 0.0
             per_case = (((S_p - S_t) / st["y_std"]) ** 2).flatten(1).mean(1) if args.case_clip > 0 else None
             if args.sob_weight > 0:
-                dirs = [torch.randn(B, static.K, device=dev) for _ in range(args.sob_dirs)]
-                dS = dS_b.to(dev, non_blocking=True)                             # (B,[C,]K,N,6) f16
-                for v, Jv in zip(dirs, directional(S_p, t, dirs)):
-                    if rows_b is None:          # load_linear: every row of each design, one direction per design
+                if ex is not None:
+                    dirs, labels = zip(*label_directions(dS_b, args.sob_dirs, static.K, dev))
+                else:
+                    dirs = [torch.randn(B, static.K, device=dev) for _ in range(args.sob_dirs)]
+                    labels = [None] * len(dirs)
+                    dS = dS_b.to(dev, non_blocking=True)                         # (B,[C,]K,N,6) f16
+                for v, Jt, Jv in zip(dirs, labels, directional(S_p, t, list(dirs))):
+                    if Jt is not None:
+                        pass
+                    elif rows_b is None:          # load_linear: every row of each design, one direction per design
                         Jt = torch.stack([torch.einsum("k,cknx->cnx", v[b], dS[b].float()) for b in range(B)])
                         Jv, Jt = Jv.flatten(0, 1), Jt.flatten(0, 1)
                     else:
@@ -1100,13 +1263,14 @@ def main():
                 run[k] += x
             run["gmax"] = max(run["gmax"], gnorm)
             if guard is not None:
-                if step % guard.every == 0 and step >= args.warmup_steps and float(np.mean(guard.recent or [0])) < 2 * float(
+                if step % guard.every == 0 and step >= args.warmup_steps and float(guard.level(guard.recent or [0])) < 2 * float(
                         np.median(guard.hist or [float("inf")])):
                     guard.snapshot(step, model, opt)
                 if guard.check(gnorm, step, step >= args.warmup_steps):
-                    m200, base = float(np.mean(guard.recent)), float(np.median(guard.hist))
+                    m200, base = float(guard.level(guard.recent)), float(np.median(guard.hist))
                     step0 = guard.restore(model, opt)
                     lr_scale *= 0.5
+                    rolled = True
                     ep_loss, ep_n = 0.0, 0          # the epoch loss (plateau rule) counts only post-rollback steps
                     print(f"[rollback] step {step}: 200-step mean grad {m200:.2f} > {args.rollback_k:g} x healthy median "
                           f"{base:.2f}; restored the step-{step0} snapshot, lr x0.5 -> {args.lr * lr_scale:.2e} "
@@ -1120,7 +1284,7 @@ def main():
                       f"sob {run['sob'] / n:.4f}, dS-dir rel {run['r'] / n:.3f}"
                       + (f", u {run['u'] / n:.4f}, eq rel {run['eq'] / n:.4f} unlabeled {run['eq_unl'] / n:.4f}"
                          if args.predict_u or args.mixed else "")
-                      + (f", cons rel {run['cons'] / n:.4f} unlabeled {run['cons_unl'] / n:.4f}" if args.mixed else "") + f") lr {lr:.2e} "
+                      + (f", cons rel {run['cons'] / n:.4f} unlabeled {run['cons_unl'] / n:.4f}, compat rel {run['compat'] / n:.4f}" if args.mixed else "") + f") lr {lr:.2e} "
                       f"grad {run['gnorm'] / n:.2f} (max {run['gmax']:.1f}) "
                       + (f"case-grad median {run['cmed'] / n:.2f}, {100 * run['capped'] / n:.1f}% cut >2x "
                          if args.case_clip > 0 else "") + f"{n / dt:.2f} steps/s "
@@ -1140,7 +1304,10 @@ def main():
                       flush=True)
                 return
         ep_loss /= max(ep_n, 1)
-        if ep_loss > prev_epoch_loss * 0.995:
+        if args.guard_robust and rolled:                # replayed steps: not comparable with a full epoch, nor is the next
+            ep_loss = prev_epoch_loss = float("inf")
+            rolled = False
+        elif ep_loss > prev_epoch_loss * 0.995:
             lr_scale *= 0.5
             print(f"[lr] epoch loss {ep_loss:.4f} did not improve on {prev_epoch_loss:.4f}: lr x0.5", flush=True)
         lr_scale *= 0.99

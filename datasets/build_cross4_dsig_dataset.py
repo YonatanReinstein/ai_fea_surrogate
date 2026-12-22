@@ -162,7 +162,21 @@ def sample_mix(n, seed, frac=(0.2, 0.4, 0.4), amp=(0.05, 0.5), amp_hc=(0.5, 2.0)
     return [pool[i][0] for i in order], [pool[i][1] for i in order]
 
 
-def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True):
+class TooStressed(Exception):
+    pass
+
+
+def compact_view(s, dS, n_dirs, seed):
+    """Training copy of a design: dS (C,K,N,6) replaced by its products with n_dirs fixed
+    random unit-variance directions, dSv[c,m] = sum_k V[m,k] dS[c,k] (float16). Any
+    combination of the rows of V has an exact label too. float32 where float16 would overflow."""
+    V = np.random.default_rng(list(seed)).standard_normal((n_dirs, dS.shape[1])).astype(np.float32)
+    dSv = np.einsum("mk,cknx->cmnx", V, dS.astype(np.float32), optimize=True)
+    # a sum over 121 tiles can pass float16's range where dS itself does not: keep such a design in float32
+    return dict(V=V, dSv=dSv.astype(np.float16 if np.abs(dSv).max() < 6e4 else np.float32))
+
+
+def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True, ks_skip=0.0):
     """Returns (sample, shared) as described in the module docstring, values
     in float64 (the caller casts)."""
     from core.IritModel import IritCModel
@@ -227,8 +241,10 @@ def solve_design(dims, bc, rows, F, rho_mpa, workers=10, need_ds=True):
                   load_rows=np.array(rows, np.int32))
     tm["solve+stress"] = time.time() - _t; _t = time.time()
     out["_timing"] = tm
+    if ks_skip > 0 and float(out["ks"].max()) > ks_skip:
+        raise TooStressed(f"KS {float(out['ks'].max()):.0f} MPa > {ks_skip:g}")
     if not need_ds:
-        out["_U"] = Uc
+        out["_U"], out["_D_tile"] = Uc, D_tile
         return out, shared
 
     # ---- direct sensitivities, one tile at a time on its few elements ----
@@ -319,6 +335,14 @@ def mesh_design(dims, bc, rows, F):
 U_SCALE = 1e3          # U and dU are stored in mm (the solve is in m)
 
 
+def tile_motion(D_tile, node_ids, keys):
+    """The sparse dX/dt arrays of displacement_view, without needing dU."""
+    index = {int(n): k for k, n in enumerate(node_ids)}
+    nnz = [(index[nid], j, v) for j, k in enumerate(keys) for nid, v in (D_tile.get(k) or {}).items()]
+    return dict(Dt_node=np.array([a[0] for a in nnz], np.int32), Dt_tile=np.array([a[1] for a in nnz], np.int16),
+                Dt_v=np.array([a[2] for a in nnz], np.float32).reshape(-1, 3))
+
+
 def displacement_view(s, keys, du_dtype=np.float16):
     """The --save_u arrays of one design, from solve_design's private outputs:
       U   (C,N,3) float32   displacement, mm
@@ -375,6 +399,12 @@ def main():
     p.add_argument("--ids", default="",
                    help="JSON file: a list of design indices, or a split.json (train + val); build only those "
                         "(same sampler and seed, so design i is the full build's design i)")
+    p.add_argument("--ks_skip", type=float, default=0.0, help="skip (mark .failed) a design above this KS on any row, before the dS step")
+    p.add_argument("--save_u_dt", action="store_true", help="store U, F and the sparse dX/dt, not dU")
+    p.add_argument("--compact_dir", default="", help="also write the training copy here (compact_view: projected dS; U, F, dX/dt)")
+    p.add_argument("--compact_dirs", type=int, default=16)
+    p.add_argument("--throttle_gb", type=float, default=0.0,
+                   help="wait while output_dir/designs holds more than this: a mover archives the files and leaves <id>.moved")
     args = p.parse_args()
     for k, v in REQUIRED_ENV.items():
         if os.environ.get(k) != v:
@@ -409,6 +439,9 @@ def main():
                "stress_order": ["sxx", "syy", "szz", "sxy", "sxz", "syz"], "stress_unit": "MPa",
                "dS_unit": "MPa per unit tile thickness", "dS_dtype": "float16",
                "sensitivity": "direct differentiation, nodal forces held fixed",
+               "argv": sys.argv[1:], "ks_skip": args.ks_skip, "compact_dirs": args.compact_dirs,
+               "designs_sha256": hashlib.sha256(json.dumps(designs).encode()).hexdigest(),
+               "reproduce": "reproduce/ holds the code, dims.json and volume_lookup.npz; same argv -> same designs",
                "save_u": args.save_u, "U_unit": "mm" if args.save_u else None,
                "env": {k: v for k, v in os.environ.items() if k.startswith(("FEA_", "CROSS4_"))}}
         for name, obj in (("config.json", cfg), ("designs.json", {"designs": designs, "kinds": kinds})):
@@ -451,8 +484,10 @@ def main():
         progress = 0
         for i in mine:
             path = f"{out}/designs/{i:05d}.npz"
-            if os.path.exists(path) or os.path.exists(path[:-4] + ".failed"):
+            if any(os.path.exists(q) for q in (path, path[:-4] + ".failed", path[:-4] + ".moved")):
                 continue
+            while args.throttle_gb and dir_size_gb(f"{out}/designs") > args.throttle_gb:
+                time.sleep(60)
             size_gb = dir_size_gb(out) if done % 20 == 0 else size_gb   # other workers write too
             free_gb = shutil.disk_usage(out).free / 1e9
             if size_gb > args.max_gb or free_gb < args.min_free_gb:
@@ -462,7 +497,7 @@ def main():
                 break
             if args.claim and not claim(i):
                 continue
-            if os.path.exists(path):
+            if os.path.exists(path) or os.path.exists(path[:-4] + ".moved"):
                 continue
             dims = {k: float(designs[i][k]) for k in keys}
             t0 = time.time()
@@ -471,7 +506,7 @@ def main():
                     s, shared = mesh_design(dims, bc, rows, F)
                 else:
                     s, shared = solve_design(dims, bc, rows, F, args.stress_ks_rho_mpa, workers=args.mesh_workers,
-                                             need_ds=not args.u_only)
+                                             need_ds=not args.u_only, ks_skip=args.ks_skip)
             except Exception as e:
                 print(f"[worker {args.worker}] design {i} FAILED: {str(e).splitlines()[0][:200]}", flush=True)
                 open(path[:-4] + ".failed", "w").write(str(e)[:2000])
@@ -508,7 +543,8 @@ def main():
                 tmp = f"{path}.tmp{os.getpid()}.npz"
                 np.savez(tmp, t=np.array([dims[k] for k in keys], np.float32), coords=s["coords"].astype(np.float32),
                          S=s["S"].astype(np.float32), ks=s["ks"].astype(np.float32),
-                         U=(s["_U"] * U_SCALE).astype(np.float32), F=s["_F"].astype(np.float32))
+                         U=(s["_U"] * U_SCALE).astype(np.float32), F=s["_F"].astype(np.float32),
+                         **(tile_motion(s["_D_tile"], shared["node_ids"], keys) if args.save_u_dt else {}))
                 os.replace(tmp, path)
                 if args.claim:
                     try:
@@ -523,7 +559,16 @@ def main():
                 print(f"[worker {args.worker}] design {i}: |dS| {np.abs(s['dS']).max():.3g} overflows float16 -- skipped", flush=True)
                 open(path[:-4] + ".failed", "w").write("dS overflows float16")
                 continue
-            extra = displacement_view(s, keys, np.dtype(args.du_dtype).type) if args.save_u else {}
+            extra = displacement_view(s, keys, np.dtype(args.du_dtype).type) if args.save_u or args.save_u_dt or args.compact_dir else {}
+            if not args.save_u:
+                extra.pop("dU", None)
+            if args.compact_dir:
+                os.makedirs(f"{args.compact_dir}/designs", exist_ok=True)
+                cp = f"{args.compact_dir}/designs/{i:05d}.npz"
+                small = dict(t=np.array([dims[k] for k in keys], np.float32), coords=s["coords"].astype(np.float32),
+                             S=s["S"].astype(np.float32), ks=s["ks"].astype(np.float32), dks=s["dks"].astype(np.float32))
+                np.savez(f"{cp}.tmp{os.getpid()}.npz", **small, **extra, **compact_view(s, s["dS"], args.compact_dirs, (args.seed, i)))
+                os.replace(f"{cp}.tmp{os.getpid()}.npz", cp)
             tmp = f"{path}.tmp{os.getpid()}.npz"
             np.savez(tmp, t=np.array([dims[k] for k in keys], np.float32),
                      coords=s["coords"].astype(np.float32), S=s["S"].astype(np.float32),
@@ -544,7 +589,7 @@ def main():
         if stop or not args.claim:
             break
         left = [i for i in mine if not os.path.exists(f"{out}/designs/{i:05d}.npz")
-                and not os.path.exists(f"{out}/designs/{i:05d}.failed")]
+                and not os.path.exists(f"{out}/designs/{i:05d}.moved") and not os.path.exists(f"{out}/designs/{i:05d}.failed")]
         if not left:
             break
         if progress == 0:
