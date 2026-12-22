@@ -1,7 +1,7 @@
 """Grid CNN surrogate: a 3D U-Net over the whole mesh as one logical grid.
 
 Every mesh node is one point of a dense grid (utils.structured_grid); its
-attributes are the channels of that point. Points without a node (the holes) are
+raw inputs are the channels of that point (no per-node encoder). Points without a node (the holes) are
 kept at exactly zero: features are masked after every convolution and the norms
 take their statistics over solid points only, so a hole acts like the padding
 outside the mesh. No per-node embedding and no edges."""
@@ -65,7 +65,7 @@ class GridCNN(nn.Module):
         self.register_buffer("node_point", torch.zeros(num_nodes, dtype=torch.long))
         for l, s in enumerate(shapes):
             self.register_buffer(f"mask{l}", torch.zeros(1, 1, *s))
-        self.node_enc = MLP([node_in_dim, dims[0], dims[0]], norm=None, act="gelu")     # smooth: trained on its derivatives
+        self.stem = nn.Conv3d(node_in_dim, dims[0], **_kernel(shapes[0]))      # raw node inputs -> channels
         L = len(dims)
         self.enc = nn.ModuleList([nn.ModuleList([_Res(dims[l], shapes[l]) for _ in range(blocks)]) for l in range(L)])
         self.down_norm = nn.ModuleList([MaskedGroupNorm(dims[l]) for l in range(L - 1)])
@@ -110,11 +110,9 @@ class GridCNN(nn.Module):
 
     def forward(self, x):
         B, N, _ = x.shape
-        h = self.node_enc(x.reshape(B * N, -1)).view(B, N, -1)
-        C = h.size(2)
-        G = h.new_zeros(B, C, self.mask0.numel()).index_copy(2, self.node_point, h.transpose(1, 2))
-        G = G.view(B, C, *self.grid_shape)
+        G = x.new_zeros(B, x.size(2), self.mask0.numel()).index_copy(2, self.node_point, x.transpose(1, 2))
         masks = [getattr(self, f"mask{l}") for l in range(len(self.enc))]
+        G = self.stem(G.view(B, -1, *self.grid_shape)) * masks[0]
         skips = []
         for l, blocks in enumerate(self.enc):
             for b in blocks:
@@ -134,7 +132,7 @@ class GridCNN(nn.Module):
                 G = b(G, masks[l])
             feats[l] = G
         h = self.out_norm(G, masks[0]).flatten(2)[:, :, self.node_point].transpose(1, 2)
-        out = self.head(h.reshape(B * N, C)).view(B, N, -1)
+        out = self.head(h.reshape(B * N, -1)).view(B, N, -1)
         if not self.ms_levels:
             return out
         return out, [self.ms_head[l - 1](feats[l]).flatten(2).transpose(1, 2) for l in range(1, self.ms_levels + 1)]

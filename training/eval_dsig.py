@@ -25,6 +25,7 @@ res = {}
 for r in a.runs:
     run, _, ck = r.partition(":")
     ck = torch.load(os.path.join(run, ck or "last.pt"), map_location=dev, weights_only=False)
+    T.check_ckpt(ck)
     args = argparse.Namespace(**ck["args"])
     assert args.mixed
     s = DsigStatic(args.data)

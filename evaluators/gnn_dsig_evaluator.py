@@ -62,6 +62,8 @@ class GNNDsigEvaluator(BaseEvaluator):
         self.dims_keys = list(json.load(open(f"data/{geometry_name}/CAD_model/dims.json")))
 
         ck = torch.load(self.ckpt_path, map_location="cpu", weights_only=False)
+        assert ck["model_kwargs"].get("arch") not in ("grid_cnn", "tile_tf"), \
+            "grid models take the design's node coordinates: dX/dt is not wired into this evaluator yet"
         self.model = build_model(ck["model_kwargs"]).to(dev)
         self.model.set_tile_grid(self.NX, self.NY, self.NZ)
         self.model.float()            # importing core.fem_adjoint makes float64 the default dtype

@@ -111,6 +111,13 @@ def build_model(model_kwargs, **extra):
     return cls(**kw, **extra)
 
 
+def check_ckpt(ck):
+    """Grid models trained before 2026-12-22 took the reference coords in the slots that now hold
+    the design's own: same shapes, so they would load without an error and predict wrongly."""
+    assert ck["model_kwargs"].get("arch") not in ("grid_cnn", "tile_tf") or ck.get("node_coords") == "design", \
+        "checkpoint of a grid model trained on reference coordinates: run it from the physics-u worktree"
+
+
 class Batcher:
     """Builds model inputs for B load rows of one design from a differentiable
     t (B,K) in dims order. The graph is the same for every design, so the
@@ -142,17 +149,22 @@ class Batcher:
             self._grid = torch.as_tensor(avg / avg.sum(1, keepdims=True), device=self.dev)
         return self._grid
 
-    def forward_grid(self, model, t, load_w):
-        """Grid CNN (utils/grid_cnn.py). Input per node (6): reference coords (3),
-        anchored, the force on the node (MN; its direction is fixed), thickness of its
-        tile. The load is described by the nodal forces only."""
+    def forward_grid(self, model, t, load_w, X):
+        """Grid CNN (utils/grid_cnn.py). Input per node (6): the design's own
+        coordinates X (B,N,3), anchored, the force on the node (MN; its direction is fixed), thickness of its
+        tile. The load is described by the nodal forces only.
+        With X = geom(...) autograd returns the total d/dt = (d/dt at fixed X) + d/dX . dX/dt."""
         st, B, N = self.st, t.size(0), self.s.N
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
         force = load_w * (float(self.s.cfg["load_N"]) / 1e6)
         with torch.autocast("cuda", enabled=False):     # thickness averaging at full precision
             t_node = tn @ self.grid().T.to(tn.dtype)
-        x = [self.ref.expand(B, N, 3), self.anch.expand(B, N, 1), force[..., None], t_node[..., None]]
-        pred = model(torch.cat([v.to(tn.dtype) for v in x], dim=2))
+        x = [(X - st["ref_mean"]) / st["ref_std"], self.anch.expand(B, N, 1), force[..., None], t_node[..., None]]
+        return self._grid_out(model(torch.cat([v.to(tn.dtype) for v in x], dim=2)), model)
+
+    def _grid_out(self, pred, model):
+        """Model output -> physical units (and the multiscale coefficients, if any)."""
+        st = self.st
         if getattr(model, "ms_levels", 0):
             pred, coefs = pred
             self._coefs = [c.float() * st[f"ms_std{l}"] + st[f"ms_mean{l}"] for l, c in enumerate(coefs)]
@@ -177,13 +189,14 @@ class Batcher:
         out = []
         for b in range(t.size(0)):
             node, tile, v = Dt[b]
+            assert len(node), "design without dX/dt (Dt_*): its d/dt would be incomplete"
             dx = (t[b] - t0[b]).float()[tile][:, None] * v.float()
             out.append(X0[b].float().index_add(0, node, dx))
         return torch.stack(out)
 
     def stress_u(self, model, t, load_w, X):
         """(stress (B,N,6) MPa from the predicted displacement, u (B,N,3) mm)."""
-        u = self.full_u(X, self.forward_grid(model, t, load_w))
+        u = self.full_u(X, self.forward_grid(model, t, load_w, X))
         with torch.autocast("cuda", enabled=False):      # strain = small differences of u: full precision
             S = self.ops.nodal_stress(X.float(), u.float() / 1e3) / 1e6
         return S, u
@@ -211,8 +224,9 @@ class Batcher:
         self.gidx = torch.as_tensor(slot[:, k_of_p], device=self.dev)        # (M,8)
 
     def forward_mixed(self, model, t, load_w, X):
-        """(integration-point stress (B,M,8,6) MPa, u (B,N,3) mm)."""
-        o = self.forward_grid(model, t, load_w)                               # (B,N,51), physical units
+        """(integration-point stress (B,M,8,6) MPa, u (B,N,3) mm). X: node coordinates,
+        an input of the model: geom(...) wherever d/dt is taken."""
+        o = self.forward_grid(model, t, load_w, X)                               # (B,N,51), physical units
         B, N = o.shape[:2]
         sig = o[..., :48].reshape(B, N * 8, 6)[:, self.gidx.reshape(-1)].reshape(B, -1, 8, 6)
         return sig, self.full_u(X, o[..., 48:])
@@ -280,7 +294,9 @@ class Batcher:
         C, dev = t.size(0), self.dev
         if getattr(self, "mixed", False):
             X0 = d["coords"].to(dev).float()[None].expand(C, -1, -1)
-            sig, u = self.forward_mixed(model, t, lw, X0)
+            Dt = tuple(d[k].to(dev) for k in ("Dt_node", "Dt_tile", "Dt_v"))
+            X = self.geom(X0, d["t"].to(dev)[None].expand(C, -1), t, [Dt] * C)
+            sig, u = self.forward_mixed(model, t, lw, X)
             U = d["U"].to(dev).float()
             self._vf = (d["vf_v"].to(dev), d["vf_e0"].to(dev)) if "vf_v" in d else None
             self._last = (X0, sig.detach(), u.detach(), d["F"].to(dev).float(), U, self.gauss_label(X0, U))
@@ -310,7 +326,7 @@ class Batcher:
         if getattr(model, "load_linear", False):
             return self.forward_rows(model, t, load_w[:, None])[:, 0]
         if getattr(model, "grid_cnn", False):
-            return self.forward_grid(model, t, load_w)
+            raise ValueError("grid models take the design's node coordinates: call forward_grid / forward_mixed")
         st, B, N, K = self.st, t.size(0), self.s.N, self.s.K
         tn = (t[:, self.perm] - st["t_mean"]) / st["t_std"]                      # (B,K) IRIT order
         x = torch.cat([self.ref.expand(B, N, 3), (load_w / st["lw_scale"])[..., None],
@@ -978,8 +994,10 @@ def main():
     st = {k: v.to(dev) for k, v in st.items()}
     bt = Batcher(static, st, dev)
     bt.ms = ms
+    assert args.arch not in ("grid_cnn", "tile_tf") or args.mixed or args.predict_u, \
+        "grid models take the design's node coordinates and dX/dt: use --mixed or --predict_u on a --save_u dataset"
     if args.mixed:
-        assert args.arch == "grid_cnn" and args.mirror_aug == 0 and args.case_clip == 0 and not args.predict_u
+        assert args.arch in ("grid_cnn", "tile_tf") and args.mirror_aug == 0 and args.case_clip == 0 and not args.predict_u
         mp = json.load(open("data/cross4_11x11/CAD_model/material_properties.json"))
         bt.enable_mixed(FEOps(static.elements, static.anchored, mp["young_modulus"], mp["poisson_ratio"]).to(dev))
     if args.predict_u:
@@ -1009,7 +1027,7 @@ def main():
                             box=tuple(int(x) for x in np.max(ext, axis=0)), stem_dim=tdims[0], tile_dims=tdims,
                             d_model=args.tf_dim, depth=args.tf_depth, heads=args.tf_heads, qk_norm=args.tf_qknorm,
                             stem_blocks=args.grid_blocks, tile_blocks=args.grid_blocks, dec_blocks=args.grid_blocks,
-                            node_out_dim=6)
+                            node_out_dim=51 if args.mixed else 6)
     else:
         model_kwargs = dict(node_in_dim=6, edge_in_dim=4, hidden_dim=args.hidden_dim,
                             tile_in_dim=4 if args.load_pos_features else 2, num_pos_nodes=static.N,
@@ -1031,6 +1049,7 @@ def main():
     best_uni = -float("inf")
     if os.path.exists(ck_path):
         ck = torch.load(ck_path, map_location=dev, weights_only=False)
+        check_ckpt(ck)
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"])
         start_epoch, step, best = ck["epoch"], ck["step"], ck["best"]
         prev_epoch_loss, lr_scale = ck["prev_epoch_loss"], ck["lr_scale"]
@@ -1042,7 +1061,7 @@ def main():
                     "epoch": epoch, "step": step, "best": best, "prev_epoch_loss": prev_epoch_loss,
                     "lr_scale": lr_scale, "args": vars(args), "model_kwargs": model_kwargs,
                     "stats": {k: v.cpu() for k, v in st.items()}, "ctrl": ctrl,
-                    "ref_coords": static.ref_coords, **(extra or {})}, path + ".tmp")
+                    "ref_coords": static.ref_coords, "node_coords": "design", **(extra or {})}, path + ".tmp")
         os.replace(path + ".tmp", path)
 
     mk_loader = lambda ds, shuffle, workers: torch.utils.data.DataLoader(
@@ -1080,7 +1099,7 @@ def main():
     rows = static.rows
 
     uni_path = os.path.join(args.data, "exact_uniform_0.2.npz")
-    uni = dict(np.load(uni_path), t=0.2) if os.path.exists(uni_path) else None
+    uni = dict(np.load(uni_path), t=0.2) if os.path.exists(uni_path) and args.arch not in ("grid_cnn", "tile_tf") else None
 
     def run_val(epoch):
         t_v = time.time()
@@ -1140,7 +1159,9 @@ def main():
                 lw = lw_b.to(dev, non_blocking=True)
                 if ex is not None and args.mixed:
                     X = ex["X0"].to(dev).float()
-                    sig_p, u_p = bt.forward_mixed(model, t, lw, X)
+                    # the model's input: same values as X, with dX/dt attached
+                    Xt = bt.geom(X, t_b.to(dev), t, [tuple(a.to(dev) for a in D) for D in ex["Dt"]])
+                    sig_p, u_p = bt.forward_mixed(model, t, lw, Xt)
                     S_p = bt.nodal_S(sig_p)
                 elif ex is not None:
                     X = bt.geom(ex["X0"].to(dev), t_b.to(dev), t,
@@ -1202,7 +1223,7 @@ def main():
                     if unl is not None:
                         tu, lwu, Xu, Fu = (x.to(dev, non_blocking=True) for x in next(unl))
                         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(args.amp)):
-                            uu = bt.full_u(Xu, bt.forward_grid(model, tu, lwu))
+                            uu = bt.full_u(Xu, bt.forward_grid(model, tu, lwu, Xu))
                         r_un = bt.eq_rel(Xu, uu, Fu)
                         terms.append((r_un / (1 + r_un / 2)).mean())
                         run["eq_unl"] += float(r_un.detach().mean())
