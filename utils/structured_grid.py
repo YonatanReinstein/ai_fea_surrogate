@@ -61,3 +61,20 @@ def grid_index(elements, coords=None):
     I = I - I.min(0)
     assert len(np.unique(I, axis=0)) == N, "two nodes on one grid point (mesh folds over itself)"
     return I, tuple(int(x) for x in I.max(0) + 1)
+
+
+def tile_pitch(index, elements, elem_tile):
+    """(cells per tile in the plane, empty points to add before each axis so that
+    every tile starts at a multiple of it). Cells outside the regular tiling (a pad
+    at one end) count to their tile in elem_tile, so tiles are located by their ends."""
+    index, elements, elem_tile = np.asarray(index), np.asarray(elements), np.asarray(elem_tile)
+    pts = [index[np.unique(elements[elem_tile == k])] for k in np.unique(elem_tile)]
+    lo, hi = np.array([p.min(0) for p in pts]), np.array([p.max(0) for p in pts])
+    pitch = int((hi - lo)[:, 1:].min())
+    lead = [0, 0, 0]
+    for a in (1, 2):
+        assert len(set(hi[:, a] % pitch)) == 1, "tiles do not repeat at a fixed pitch"
+        lead[a] = int(-hi[0, a] % pitch)
+        inner = lo[:, a] > lo[:, a].min()
+        assert ((lo[inner, a] + lead[a]) % pitch == 0).all(), "tiles do not repeat at a fixed pitch"
+    return pitch, tuple(lead)

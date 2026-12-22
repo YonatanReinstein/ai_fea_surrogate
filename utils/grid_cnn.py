@@ -4,7 +4,14 @@ Every mesh node is one point of a dense grid (utils.structured_grid); its
 raw inputs are the channels of that point (no per-node encoder). Points without a node (the holes) are
 kept at exactly zero: features are masked after every convolution and the norms
 take their statistics over solid points only, so a hole acts like the padding
-outside the mesh. No per-node embedding and no edges."""
+outside the mesh. No per-node embedding and no edges.
+
+The levels follow the tiling. A tile is `pitch` cells wide (cross4: 9 = 3 hole, 3
+arm, 3 hole), and the strides down to the tile level are the prime factors of the
+pitch (3, 3), so every tile is sampled at the same places. The last of them reads
+exactly one tile's own points, borders included: one point per tile. Below that the
+tile grid is halved. Upsampling interpolates between the positions the strided
+convs really sample."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -45,56 +52,79 @@ class _Res(nn.Module):
         return x + self.conv(F.gelu(self.norm(x, mask))) * mask
 
 
+def _factors(n):
+    f, p = [], 2
+    while n > 1:
+        while n % p == 0:
+            f.append(p)
+            n //= p
+        p += 1
+    return f
+
+
+def _interp(n, m, stride, first):
+    """(n, m) linear interpolation from m coarse points at fine positions first + stride * i."""
+    x = ((torch.arange(n, dtype=torch.float32) - first) / stride).clamp(0, m - 1)
+    lo = x.floor().long().clamp(max=max(m - 2, 0))
+    W = torch.zeros(n, m)
+    W[torch.arange(n), lo] = 1 - (x - lo)
+    if m > 1:
+        W[torch.arange(n), lo + 1] = x - lo
+    return W
+
+
 class GridCNN(nn.Module):
     """x (B, N, node_in_dim) -> (B, N, node_out_dim). dims: channels per level,
-    finest first; every level below the first halves each axis longer than 1."""
+    finest first. pitch: cells per tile in the plane; lead: empty points put before
+    each axis so that tiles start at multiples of the pitch (structured_grid.tile_pitch)."""
     grid_cnn = True
 
-    def __init__(self, node_in_dim, num_nodes, grid_shape, dims=(64, 128, 192, 192, 192), blocks=2, node_out_dim=6,
-                 use_checkpoint=False, ms_levels=0):
+    def __init__(self, node_in_dim, num_nodes, grid_shape, pitch, lead, dims=(64, 128, 192, 192, 192), blocks=2,
+                 node_out_dim=6, use_checkpoint=False):
         super().__init__()
         assert not use_checkpoint, "use_checkpoint is not wired for grid_cnn"
-        self.grid_shape = tuple(grid_shape)
-        shapes, strides = [self.grid_shape], []
-        for _ in dims[1:]:
-            s = tuple(2 if d > 1 else 1 for d in shapes[-1])
-            strides.append(s)
-            shapes.append(tuple((d - 1) // x + 1 for d, x in zip(shapes[-1], s)))
+        self.lead = tuple(lead)
+        self.grid_shape = tuple(n + a for n, a in zip(grid_shape, self.lead))
+        assert all((n - 1) % pitch == 0 for n in self.grid_shape[1:]), "the grid is not a whole number of tiles"
+        to_tile = _factors(pitch)
+        L = len(dims)
+        assert L > len(to_tile), "too few levels to reach one point per tile"
+        self.tile_level = len(to_tile)
+        shapes, downs = [self.grid_shape], []
+        for l in range(L - 1):
+            spec = []
+            for a, d in enumerate(shapes[-1]):
+                if d == 1:
+                    spec.append((1, 1, 0))
+                elif a == 0 or l >= len(to_tile):
+                    spec.append((3, 2, 1))                                   # (kernel, stride, padding)
+                elif l == len(to_tile) - 1:
+                    spec.append((to_tile[l] + 1, to_tile[l], 0))             # one tile, both borders
+                else:
+                    spec.append((2 * (to_tile[l] // 2) + 1, to_tile[l], to_tile[l] // 2))
+            new = tuple((d + 2 * p - k) // s + 1 for d, (k, s, p) in zip(shapes[-1], spec))
+            for a, (k, s, p) in enumerate(spec):
+                self.register_buffer(f"up{l}_{a}", _interp(shapes[-1][a], new[a], s, (k - 1) / 2 - p), persistent=False)
+            downs.append(dict(zip(("kernel_size", "stride", "padding"), zip(*spec))))
+            shapes.append(new)
         self.shapes = shapes
         # persistent, so a checkpoint carries its own grid
         self.register_buffer("node_point", torch.zeros(num_nodes, dtype=torch.long))
         for l, s in enumerate(shapes):
             self.register_buffer(f"mask{l}", torch.zeros(1, 1, *s))
         self.stem = nn.Conv3d(node_in_dim, dims[0], **_kernel(shapes[0]))      # raw node inputs -> channels
-        L = len(dims)
         self.enc = nn.ModuleList([nn.ModuleList([_Res(dims[l], shapes[l]) for _ in range(blocks)]) for l in range(L)])
         self.down_norm = nn.ModuleList([MaskedGroupNorm(dims[l]) for l in range(L - 1)])
-        self.down = nn.ModuleList([nn.Conv3d(dims[l], dims[l + 1], stride=strides[l], **_kernel(shapes[l]))
-                                   for l in range(L - 1)])
+        self.down = nn.ModuleList([nn.Conv3d(dims[l], dims[l + 1], **downs[l]) for l in range(L - 1)])
         self.up_proj = nn.ModuleList([nn.Conv3d(dims[l + 1], dims[l], 1) for l in range(L - 1)])
         self.dec = nn.ModuleList([nn.ModuleList([_Res(dims[l], shapes[l]) for _ in range(blocks)]) for l in range(L - 1)])
         self.out_norm = MaskedGroupNorm(dims[0])
         self.head = MLP([dims[0], dims[0], node_out_dim], norm=None, act="gelu")
-        # ms_levels > 0 (utils/multiscale_u.py): also 12 displacement coefficients at every coarse point of
-        # levels 1..ms_levels; levels past the U-Net's own come from further strided convs of the bottleneck
-        self.ms_levels = ms_levels
-        if ms_levels:
-            assert ms_levels >= L - 1
-            self.ms_down, self.ms_head = nn.ModuleList(), nn.ModuleList()
-            for l in range(L, ms_levels + 1):
-                s = tuple(2 if d > 1 else 1 for d in shapes[-1])
-                self.ms_down.append(nn.Conv3d(dims[-1], dims[-1], stride=s, **_kernel(shapes[-1])))
-                shapes.append(tuple((d - 1) // x + 1 for d, x in zip(shapes[-1], s)))
-            for l in range(1, ms_levels + 1):
-                d = dims[min(l, L - 1)]
-                self.ms_head.append(nn.Sequential(nn.Conv3d(d, d, 1), nn.GELU(), nn.Conv3d(d, 12, 1)))
-                for q in self.ms_head[-1][-1].parameters():      # start from the mean displacement: random
-                    nn.init.zeros_(q)                            # coefficients give 20x stress errors
 
     def set_grid(self, index):
         """index (N,3) grid point of every node. A coarse point is solid when the
         strided conv that makes it sees any solid point."""
-        i = torch.as_tensor(index, device=self.node_point.device)
+        i = torch.as_tensor(index, device=self.node_point.device) + torch.tensor(self.lead, device=self.node_point.device)
         _, H, W = self.grid_shape
         self.node_point.copy_((i[:, 0] * H + i[:, 1]) * W + i[:, 2])
         m = torch.zeros(self.mask0.numel(), device=i.device)
@@ -102,11 +132,18 @@ class GridCNN(nn.Module):
         m = m.view_as(self.mask0)
         self.mask0.copy_(m)
         for l, d in enumerate(self.down):
-            m = F.max_pool3d(m, d.kernel_size, d.stride, d.padding)
+            k, p = d.kernel_size, d.padding
+            m = F.max_pool3d(F.pad(m, (p[2], p[2], p[1], p[1], p[0], p[0])), k, d.stride)
             getattr(self, f"mask{l + 1}").copy_(m)
 
     def set_tile_grid(self, NX, NY, NZ):
         """Nothing to build (interface of the hierarchical models)."""
+
+    def _up(self, l, x):
+        """Level l + 1 -> level l, each coarse point at the position it was sampled from."""
+        x = torch.einsum("bcxyz,Xx->bcXyz", x, getattr(self, f"up{l}_0"))
+        x = torch.einsum("bcxyz,Yy->bcxYz", x, getattr(self, f"up{l}_1"))
+        return torch.einsum("bcxyz,Zz->bcxyZ", x, getattr(self, f"up{l}_2"))
 
     def forward(self, x):
         B, N, _ = x.shape
@@ -120,19 +157,9 @@ class GridCNN(nn.Module):
             if l < len(self.down):
                 skips.append(G)
                 G = self.down[l](F.gelu(self.down_norm[l](G, masks[l]))) * masks[l + 1]
-        feats = {len(self.down): G}
-        h = G
-        for k, d in enumerate(self.ms_down if self.ms_levels else ()):
-            h = F.gelu(d(h))
-            feats[len(self.enc) + k] = h
         for l in reversed(range(len(self.down))):
-            up = F.interpolate(self.up_proj[l](G), size=self.shapes[l], mode="trilinear", align_corners=False)
-            G = skips[l] + up * masks[l]
+            G = skips[l] + self._up(l, self.up_proj[l](G)) * masks[l]
             for b in self.dec[l]:
                 G = b(G, masks[l])
-            feats[l] = G
         h = self.out_norm(G, masks[0]).flatten(2)[:, :, self.node_point].transpose(1, 2)
-        out = self.head(h.reshape(B * N, -1)).view(B, N, -1)
-        if not self.ms_levels:
-            return out
-        return out, [self.ms_head[l - 1](feats[l]).flatten(2).transpose(1, 2) for l in range(1, self.ms_levels + 1)]
+        return self.head(h.reshape(B * N, -1)).view(B, N, -1)

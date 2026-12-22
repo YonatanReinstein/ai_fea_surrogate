@@ -98,7 +98,7 @@ from utils.gnn_hierarchical_cnn import HierarchicalGNNCNN
 from utils.gnn_load_linear import LoadLinearGNNCNN
 from utils.grid_cnn import GridCNN
 from utils.multiscale_u import MultiscaleU
-from utils.structured_grid import grid_index
+from utils.structured_grid import grid_index, tile_pitch
 from utils.tile_transformer import TileTransformer
 
 
@@ -1014,11 +1014,12 @@ def main():
                             lin_act=bool(args.lin_act), tile_gate_bound=args.tile_gate_bound,
                             geo_spectral_norm=bool(args.geo_spectral_norm), thick_power=args.thick_power)
     elif args.arch == "grid_cnn":
+        assert not args.ms_u, "--ms_u needs a halved grid; the grid CNN's levels follow the tiles"
         index, shape = grid_index(static.elements, static.ref_coords)
+        pitch, lead = tile_pitch(index, static.elements, static.elem_tile)
         model_kwargs = dict(arch="grid_cnn", node_in_dim=6, num_nodes=static.N,
-                            grid_shape=shape, dims=tuple(int(d) for d in args.grid_dims.split(",")),
-                            blocks=args.grid_blocks, node_out_dim=51 if args.mixed else 3 if args.predict_u else 6,
-                            ms_levels=args.ms_levels if args.ms_u else 0)
+                            grid_shape=shape, pitch=pitch, lead=lead, dims=tuple(int(d) for d in args.grid_dims.split(",")),
+                            blocks=args.grid_blocks, node_out_dim=51 if args.mixed else 3 if args.predict_u else 6)
     elif args.arch == "tile_tf":
         index, shape = grid_index(static.elements, static.ref_coords)
         ext = [np.ptp(index[np.unique(static.elements[static.elem_tile == k])], axis=0) + 1 for k in range(static.K)]
@@ -1036,7 +1037,8 @@ def main():
     model.set_tile_grid(static.NX, static.NY, 1)
     if args.arch == "grid_cnn":
         model.set_grid(index)
-        print(f"[grid] {shape} points, {static.N / np.prod(shape):.0%} solid; levels {model.shapes}", flush=True)
+        print(f"[grid] {shape} points, {static.N / np.prod(shape):.0%} solid; {pitch} cells per tile, lead {lead}; "
+              f"levels {model.shapes}, one point per tile at level {model.tile_level}", flush=True)
     elif args.arch == "tile_tf":
         model.set_grid(index, static.elements, static.elem_tile, static.NX)
         print(f"[grid] {shape} points, {static.N / np.prod(shape):.0%} solid; {static.K} tile tokens, "
