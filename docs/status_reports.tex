@@ -1,0 +1,101 @@
+\documentclass[11pt]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{placeins}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\title{FEA-Compliant AI-Generated Mass Distribution in Microstructures\\
+\large Bi-weekly Status Reports}
+\author{Yonatan Reinstein}
+\date{}
+
+% Run entry template (copy into the current report's "Runs" subsection):
+%
+% \paragraph{<short run name> (job <id>, <cluster>) --- <running/done/failed/cancelled>}
+% \begin{itemize}
+%   \item \textbf{Goal:} why the run was made
+%   \item \textbf{Config:} script, key args/env (RUN\_NAME, CKPT, row, rho, t\_min, mesh, gens, lr, ...)
+%   \item \textbf{Results:} numbers (best feasible volume + exact KS stress, accuracy metrics, wall-clock time)
+%   \item \textbf{Takeaway:} what it means / what changes next
+% \end{itemize}
+%
+% Rule: a surrogate-judged feasible volume is always quoted next to the
+% exact FEM stress of the same design.
+
+\begin{document}
+\maketitle
+
+% ======================================================================
+\section{Report 1 --- Sunday 2026-11-29}
+
+\subsection{Summary}
+
+\subsection{Surrogate architecture variants}
+
+All runs: \texttt{train\_dsig}, same arguments, split (1074 train / 200 validation designs), schedule and seed (30 epochs); newton. Only the change against the baseline is listed.
+
+\begin{itemize}
+  \item \textbf{v5 baseline} (job 1521637): retrain of the deleted v5 GNN (learned per-node embedding, load-row features).
+  \item \textbf{Fourier + node embedding} (job 1522658, branch \texttt{posenc}): adds a 6-band Fourier encoding of the node $y,z$ reference coordinates (24 extra node features).
+  \item \textbf{Fourier, no embedding} (job 1527575, branch \texttt{posenc-noemb}): Fourier encoding replaces the per-node embedding (33\% of the parameters).
+  \item \textbf{No Fourier, no embedding} (job 1527576, branch \texttt{noemb}): neither; position is only in the raw coordinates.
+  \item \textbf{Grid CNN} (job 1527719, branch \texttt{gridcnn}): the mesh is one structured grid with holes ($2\times100\times106$ points, 69\% solid), so a 5-level U-Net (64--192 channels) runs on it at full resolution. Inputs per node: coordinates, anchored flag, nodal force, tile thickness; no load-row features. Fig.~\ref{fig:tile-grid} shows the grid.
+\end{itemize}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\linewidth]{figures/tile_grid.pdf}
+\caption{The cross4 mesh as one structured grid ($x=0$ face; the 2 points through the thickness are not shown). (a) Physical mesh, tiles shaded alternately; the left edge is anchored. (b) The middle tile: every node sits on one logical grid line of constant $j$ and one of constant $k$, which bend with the cross outline. (c) The same mesh on its logical $100\times106$ grid, the input to the CNN: shaded cells are solid, white cells are holes (69\% of the grid points and 56\% of the cells are solid). The box marks the tile shown in (b).}
+\label{fig:tile-grid}
+\end{figure}
+
+\begin{table}[h!]
+\centering
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+ & & & \multicolumn{3}{c}{Validation designs} & \multicolumn{3}{c@{}}{Uniform $t=0.2$} \\
+\cmidrule(lr){4-6}\cmidrule(l){7-9}
+ & Params & Train & $dKS/dt$ & KS err. & KS err. & Centred & Mirror & KS err. \\
+Variant & (M) & loss & cosine & median & p90 & cosine & rows 2--8 & max \\
+\midrule
+v5 baseline                  & 5.71 & 0.342 & 0.979 & 3.4\% & 13.6\% & 0.960 & 0.911 & 5.0\% \\
+Fourier + node embedding     & 5.71 & 0.346 & 0.979 & 3.4\% & 13.7\% & 0.937 & 0.785 & 6.2\% \\
+Fourier, no embedding        & 3.83 & 0.338 & 0.981 & 3.4\% & 12.8\% & 0.940 & 0.794 & 2.7\% \\
+No Fourier, no embedding     & 3.83 & 0.355 & 0.972 & 5.1\% & 17.9\% & 0.881 & 0.499 & 6.6\% \\
+Grid CNN                     & 5.58 & 0.151 & 0.997 & 2.2\% & 6.1\%  & 0.888 & 0.740 & 8.9\% \\
+\midrule
+Constant-direction control   &      &       & 0.614 &       &        & $\approx$0.90 & & \\
+\bottomrule
+\end{tabular}
+\caption{Mean over epochs 24--29, one seed each. Validation columns: tile-load combinations against exact FEM labels. Uniform columns: the uniform $t=0.2$ design against exact FEM; these swing strongly between epochs (Fig.~\ref{fig:epochs}).}
+\label{tab:surrogate-variants}
+\end{table}
+
+\textbf{Takeaways.} The Fourier encoding can replace the node embedding (33\% fewer parameters, same validation scores); removing both hurts every metric. The grid CNN is clearly best on the validation designs (half the train loss, KS error p90 6\% vs 14\%) but not on the uniform design, where it is weak on rows 1 and 8--9 and still swings by $\pm0.08$ between late epochs.
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\linewidth]{figures/surrogate_epochs.pdf}
+\caption{Per-epoch metrics. Shaded: epochs 24--29 averaged in Table~\ref{tab:surrogate-variants}. Dashed: constant-direction control.}
+\label{fig:epochs}
+\end{figure}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=\linewidth]{figures/surrogate_uniform_rows.pdf}
+\caption{Uniform $t=0.2$ design: centred $dKS/dt$ cosine per load row, mean over epochs 24--29. Shaded: rows 2--8.}
+\label{fig:uniform-rows}
+\end{figure}
+
+\FloatBarrier
+\subsection{Issues / blockers}
+
+\subsection{Next steps}
+
+\end{document}

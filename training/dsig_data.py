@@ -39,6 +39,14 @@ def von_mises(S):
                       + 3.0 * (sxy ** 2 + sxz ** 2 + syz ** 2) + 1e-12)
 
 
+def load_vf(static, i):
+    """{vf_v (n,N,3), vf_e0 (n,K,6)} of design i (datasets/build_virtual_fields), or {}."""
+    if not getattr(static, "vf_root", None):
+        return {}
+    with np.load(os.path.join(static.vf_root, f"{i:05d}.npz")) as z:
+        return {"vf_v": torch.as_tensor(z["v"]), "vf_e0": torch.as_tensor(z["e0"])}
+
+
 class DsigStatic:
     """Design-independent arrays, built once from mesh.npz + config.json."""
 
@@ -112,17 +120,30 @@ def design_ks(root, ids):
 class DesignDataset(torch.utils.data.Dataset):
     """Item = one design, every load row (dict of tensors):
         t (K,) dims order; load_w (C,N); S (C,N,6) MPa; dS (C,K,N,6) float16;
-        ks (C,), dks (C,K) dims order; id."""
+        ks (C,), dks (C,K) dims order; id.
+    with_u (a --save_u dataset) also: coords (N,3), U (C,N,3) mm, F (C,N,3) N,
+        Dt_node (nnz,), Dt_tile (nnz,), Dt_v (nnz,3) -- the sparse dX/dt.
+    Only the arrays used are read (the npz members are separate)."""
 
-    def __init__(self, static, design_ids, with_ds=True):
-        self.static, self.ids, self.with_ds = static, list(design_ids), with_ds
+    def __init__(self, static, design_ids, with_ds=True, with_u=False):
+        self.static, self.ids, self.with_ds, self.with_u = static, list(design_ids), with_ds, with_u
 
     def __len__(self):
         return len(self.ids)
 
     def __getitem__(self, i):
-        with open(design_path(self.static.root, self.ids[i]), "rb") as f:   # one sequential NFS read
-            z = dict(np.load(f))
+        keys = ["t", "coords", "S", "ks", "dks"] + (["dS"] if self.with_ds else []) \
+            + (["U", "F", "Dt_node", "Dt_tile", "Dt_v"] if self.with_u else [])
+        u_root = getattr(self.static, "u_root", None)
+        main_keys = [k for k in keys if not (u_root and k in ("U", "F", "Dt_node", "Dt_tile", "Dt_v"))]
+        with np.load(design_path(self.static.root, self.ids[i])) as z:
+            z = {k: z[k] for k in main_keys if k in z.files or k not in ("Dt_node", "Dt_tile", "Dt_v")}
+        if u_root and self.with_u:                  # displacement add-on (builder --u_only), same design ids
+            with np.load(design_path(u_root, self.ids[i])) as zu:
+                z.update({k: zu[k] for k in ("U", "F", "Dt_node", "Dt_tile", "Dt_v") if k in zu.files})
+        for k, shape, dt in (("Dt_node", (0,), np.int32), ("Dt_tile", (0,), np.int16), ("Dt_v", (0, 3), np.float32)):
+            if self.with_u and k not in z:          # dX/dt: only --predict_u uses it
+                z[k] = np.zeros(shape, dt)
         coords = z["coords"].astype(np.float64)
         out = dict(id=self.ids[i], t=torch.as_tensor(z["t"], dtype=torch.float32),
                    load_w=torch.as_tensor(np.stack([self.static.load_weights(coords, r) for r in self.static.rows]),
@@ -130,7 +151,32 @@ class DesignDataset(torch.utils.data.Dataset):
                    S=torch.as_tensor(z["S"]), ks=torch.as_tensor(z["ks"]), dks=torch.as_tensor(z["dks"]))
         if self.with_ds:
             out["dS"] = torch.as_tensor(z["dS"])
+        if self.with_u:
+            out.update(coords=torch.as_tensor(z["coords"]), U=torch.as_tensor(z["U"]), F=torch.as_tensor(z["F"]),
+                       Dt_node=torch.as_tensor(z["Dt_node"]).long(), Dt_tile=torch.as_tensor(z["Dt_tile"]).long(),
+                       Dt_v=torch.as_tensor(z["Dt_v"]))
+            out.update(load_vf(self.static, self.ids[i]))
         return out
+
+
+class UnlabeledDataset(torch.utils.data.Dataset):
+    """--mesh_only designs (no solve): t (K,), coords (N,3), F (C,N,3), load_w (C,N)."""
+
+    def __init__(self, static, root):
+        self.static, self.root = static, root
+        self.ids = available_designs(root)
+
+    def __len__(self):
+        return len(self.ids)
+
+    def __getitem__(self, i):
+        with np.load(design_path(self.root, self.ids[i])) as z:
+            z = {k: z[k] for k in ("t", "coords", "F")}
+        coords = z["coords"].astype(np.float64)
+        return dict(id=self.ids[i], t=torch.as_tensor(z["t"], dtype=torch.float32),
+                    coords=torch.as_tensor(z["coords"]), F=torch.as_tensor(z["F"]),
+                    load_w=torch.as_tensor(np.stack([self.static.load_weights(coords, r) for r in self.static.rows]),
+                                           dtype=torch.float32))
 
 
 # Voigt order (sxx, syy, szz, sxy, sxz, syz). Reflecting y flips the two shear
@@ -169,3 +215,27 @@ def mirror_case(t, load_w, S, dS, row, tmir, nmir, NY):
     lw2[nmir] = load_w
     dS2[:, nmir] = dS[tmir] * MIRROR_SIGN.to(dS.dtype)       # tile k of the mirror = tile tmir[k] here
     return t[tmir], lw2, S2, dS2, NY - 1 - row
+
+
+class CompactDataset(torch.utils.data.Dataset):
+    """Training copies written by the builder's --compact_dir: like a DesignDataset item with
+    with_u, but dS is replaced by dSv (C,m,N,6) = its products with the m directions V (m,K)."""
+
+    def __init__(self, static, root, ks_max=float("inf"), ids=None):
+        self.static, self.root = static, root
+        self.ids = list(ids) if ids is not None else [i for i, k in zip(available_designs(root), design_ks(root, available_designs(root)))
+                    if k.max() <= ks_max]
+
+    def __len__(self):
+        return len(self.ids)
+
+    def __getitem__(self, i):
+        with np.load(design_path(self.root, self.ids[i])) as z:
+            z = {k: z[k] for k in ("t", "coords", "S", "U", "F", "V", "dSv", "Dt_node", "Dt_tile", "Dt_v")}
+        c = z["coords"].astype(np.float64)
+        out = {k: torch.as_tensor(v) for k, v in z.items()}
+        out.update(id=self.ids[i], t=out["t"].float(), Dt_node=out["Dt_node"].long(), Dt_tile=out["Dt_tile"].long(),
+                   load_w=torch.as_tensor(np.stack([self.static.load_weights(c, r) for r in self.static.rows]),
+                                          dtype=torch.float32))
+        out.update(load_vf(self.static, self.ids[i]))
+        return out
