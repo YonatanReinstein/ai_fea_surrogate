@@ -9,7 +9,7 @@
 #SBATCH --account=cslab
 #SBATCH --gres=gpu:1
 #
-# Trains and evaluates one layout of training/sweep_levels.py.
+# Trains one layout of training/sweep_levels.py.
 #   sbatch jobs/sweep_levels.slurm NAME
 
 cd "$SLURM_SUBMIT_DIR"

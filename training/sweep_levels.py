@@ -1,7 +1,7 @@
 """Short training of one level layout of the grid CNN, to rank them: python -m training.sweep_levels NAME
 
 Everything but the strides, channels, length and learning rate halvings is training/train_dsig.py. Trains into
-training/runs/NAME, then scores its last epoch on every validation design."""
+training/runs/NAME; training/score_levels.py scores the result."""
 import sys
 
 from training import train_dsig as T
@@ -29,7 +29,4 @@ if __name__ == "__main__":
     T.STRIDES, T.DIMS = LAYOUTS[sys.argv[1]]
     T.EPOCHS, T.EPOCH_STEPS, T.VAL_DESIGNS = 10, 1000, 20
     T.halve_lr = lambda epoch, *_: epoch in (4, 6, 7, 8)        # fixed: the plateau rule fires at random in a short run
-    run = f"training/runs/{sys.argv[1]}"
-    T.main(run)
-    from training.eval_dsig import evaluate
-    evaluate(run)
+    T.main(f"training/runs/{sys.argv[1]}")
