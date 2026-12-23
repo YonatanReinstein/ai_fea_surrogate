@@ -5,8 +5,8 @@
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=128G
 #SBATCH --time=72:00:00
-#SBATCH --partition=public
-#SBATCH --account=cs
+#SBATCH --partition=newton
+#SBATCH --account=cslab
 #SBATCH --gres=gpu:1
 #
 # Trains and evaluates one layout of training/sweep_levels.py.
