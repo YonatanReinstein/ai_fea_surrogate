@@ -1,4 +1,4 @@
-"""Short training of one level layout of the grid CNN, to rank them: python -m training.sweep_levels NAME
+"""Short training of one level layout of the grid CNN, to rank them: python -m training.sweep_levels NAME[_30k]
 
 Everything but the strides, channels, length and learning rate halvings is training/train_dsig.py. Trains into
 training/runs/NAME; training/score_levels.py scores the result."""
@@ -32,7 +32,9 @@ LAYOUTS = {                                     # strides, channels per level (f
 }
 
 if __name__ == "__main__":
-    T.STRIDES, T.DIMS = LAYOUTS[sys.argv[1]]
-    T.EPOCHS, T.EPOCH_STEPS, T.VAL_DESIGNS = 10, 1000, 20
-    T.halve_lr = lambda epoch, *_: epoch in (4, 6, 7, 8)        # fixed: the plateau rule fires at random in a short run
-    T.main(f"training/runs/{sys.argv[1]}")
+    name = sys.argv[1]                          # LAYOUT: 10k steps; LAYOUT_30k: 30k steps, same schedule stretched
+    T.STRIDES, T.DIMS = LAYOUTS[name.removesuffix("_30k")]
+    T.EPOCHS, T.EPOCH_STEPS, T.VAL_DESIGNS = (30, 1000, 60) if name.endswith("_30k") else (10, 1000, 20)
+    # fixed halvings: the plateau rule fires at random in a short run
+    T.halve_lr = lambda epoch, *_: (epoch + 1) * 10 / T.EPOCHS in (5, 7, 8, 9)
+    T.main(f"training/runs/{name}")
