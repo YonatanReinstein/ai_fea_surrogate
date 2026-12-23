@@ -51,8 +51,6 @@ DIMS = (64, 128, 192, 192, 192)                 # channels per level, finest fir
 STRIDES = (3, 3, 2, 2)                          # between the levels; the first ones multiply to a tile (9 cells)
 BLOCKS = 2                                      # residual convs per level and side
 
-torch.backends.cudnn.allow_tf32 = False         # full float32: TF32 is on by default for convolutions
-
 EPOCHS, EPOCH_STEPS = 30, 3000
 BATCH, POOL = 4, 16                             # cases per step, each from another design of a pool of POOL
 LR, WEIGHT_DECAY, WARMUP_STEPS = 5e-4, 1e-4, 500
