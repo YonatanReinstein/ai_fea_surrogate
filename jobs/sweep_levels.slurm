@@ -4,7 +4,7 @@
 #SBATCH --error=logs/%x_%j.log
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=128G
-#SBATCH --time=72:00:00
+#SBATCH --time=05:00:00
 #SBATCH --partition=newton
 #SBATCH --account=cslab
 #SBATCH --gres=gpu:1

@@ -327,6 +327,7 @@ def main(run_dir):
     print(f"[data] {len(split['train'])} train / {len(split['val'])} val designs, validating on {VAL_DESIGNS}", flush=True)
 
     model = build_model(static).to(dev)
+    torch.manual_seed(SEED)                     # the same batches whatever the model's size
     print(f"[model] {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M parameters; levels {model.shapes}, "
           f"one point per tile at level {model.tile_level}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)

@@ -1,6 +1,6 @@
-"""Train and evaluate one level layout of the grid CNN: python -m training.sweep_levels NAME
+"""Short training of one level layout of the grid CNN, to rank them: python -m training.sweep_levels NAME
 
-Everything but the strides and channels is training/train_dsig.py. Trains into
+Everything but the strides, channels and length is training/train_dsig.py. Trains into
 training/runs/NAME, then scores its last epoch on every validation design."""
 import sys
 
@@ -24,6 +24,7 @@ LAYOUTS = {                                     # strides, channels per level (f
 
 if __name__ == "__main__":
     T.STRIDES, T.DIMS = LAYOUTS[sys.argv[1]]
+    T.EPOCHS, T.EPOCH_STEPS, T.VAL_DESIGNS = 10, 1000, 20
     run = f"training/runs/{sys.argv[1]}"
     T.main(run)
     from training.eval_dsig import evaluate
