@@ -44,6 +44,9 @@ from .base_evaluator import BaseEvaluator
 class GNNDsigEvaluator(BaseEvaluator):
     def __init__(self, geometry_name, ckpt_path=None, dataset_dir=None, stress_ks_rho_mpa=0.25,
                  mesh_threads=8, jacobian_workers=None):
+        raise NotImplementedError(
+            "The surrogate evaluator is written for the old thickness-only models. The current grid CNN also takes "
+            "the node coordinates, so predict() must add dG/dX . dX/dt to its gradient. Use --arch fem until then.")
         super().__init__(geometry_name)
         from training.dsig_data import DsigStatic
         from training.train_dsig import Batcher, build_model
@@ -62,8 +65,6 @@ class GNNDsigEvaluator(BaseEvaluator):
         self.dims_keys = list(json.load(open(f"data/{geometry_name}/CAD_model/dims.json")))
 
         ck = torch.load(self.ckpt_path, map_location="cpu", weights_only=False)
-        assert ck["model_kwargs"].get("arch") not in ("grid_cnn", "tile_tf"), \
-            "grid models take the design's node coordinates: dX/dt is not wired into this evaluator yet"
         self.model = build_model(ck["model_kwargs"]).to(dev)
         self.model.set_tile_grid(self.NX, self.NY, self.NZ)
         self.model.float()            # importing core.fem_adjoint makes float64 the default dtype

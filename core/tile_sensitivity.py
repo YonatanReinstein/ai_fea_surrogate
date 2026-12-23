@@ -16,7 +16,7 @@ def tile_idx_to_dims_idx(tile_idx: int, NX: int, NY: int, NZ: int) -> int:
     tile_idx-native order to line up with tile_idx-indexed per-node
     features or the coarse-grid position/adjacency tensors, which are all
     natively tile_idx-ordered (see core/geometric_jacobian.py,
-    utils/gnn_surrogate.py's _build_tile_positions) -- a dims-key-ordered
+    the former GNN's _build_tile_positions) -- a dims-key-ordered
     array indexed directly by tile_idx silently feeds most nodes another
     tile's value whenever NX != NY (this bit the old hollow_cube GNN
     pipeline on its 40x21x1 grid).

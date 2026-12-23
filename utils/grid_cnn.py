@@ -77,12 +77,9 @@ class GridCNN(nn.Module):
     """x (B, N, node_in_dim) -> (B, N, node_out_dim). dims: channels per level,
     finest first. pitch: cells per tile in the plane; lead: empty points put before
     each axis so that tiles start at multiples of the pitch (structured_grid.tile_pitch)."""
-    grid_cnn = True
 
-    def __init__(self, node_in_dim, num_nodes, grid_shape, pitch, lead, dims=(64, 128, 192, 192, 192), blocks=2,
-                 node_out_dim=6, use_checkpoint=False):
+    def __init__(self, node_in_dim, node_out_dim, num_nodes, grid_shape, pitch, lead, dims, blocks):
         super().__init__()
-        assert not use_checkpoint, "use_checkpoint is not wired for grid_cnn"
         self.lead = tuple(lead)
         self.grid_shape = tuple(n + a for n, a in zip(grid_shape, self.lead))
         assert all((n - 1) % pitch == 0 for n in self.grid_shape[1:]), "the grid is not a whole number of tiles"
@@ -135,9 +132,6 @@ class GridCNN(nn.Module):
             k, p = d.kernel_size, d.padding
             m = F.max_pool3d(F.pad(m, (p[2], p[2], p[1], p[1], p[0], p[0])), k, d.stride)
             getattr(self, f"mask{l + 1}").copy_(m)
-
-    def set_tile_grid(self, NX, NY, NZ):
-        """Nothing to build (interface of the hierarchical models)."""
 
     def _up(self, l, x):
         """Level l + 1 -> level l, each coarse point at the position it was sampled from."""
