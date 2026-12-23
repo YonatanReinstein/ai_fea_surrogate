@@ -29,6 +29,7 @@ LAYOUTS = {                                     # strides, channels per level (f
     # added after c_mid256 came out best: one step wider, and together with the wider first level
     "c_mid384": ((3, 3, 2, 2),    (64, 384, 384, 384, 384)),
     "c_96_256": ((3, 3, 2, 2),    (96, 256, 256, 256, 256)),
+    "c_96_384": ((3, 3, 2, 2),    (96, 384, 384, 384, 384)),
 }
 
 if __name__ == "__main__":
