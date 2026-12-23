@@ -48,6 +48,7 @@ MATERIAL = "data/cross4_11x11/CAD_model/material_properties.json"
 SEED = 0
 
 DIMS = (64, 128, 192, 192, 192)                 # channels per level, finest first
+STRIDES = (3, 3, 2, 2)                          # between the levels; the first ones multiply to a tile (9 cells)
 BLOCKS = 2                                      # residual convs per level and side
 
 EPOCHS, EPOCH_STEPS = 30, 3000
@@ -64,7 +65,7 @@ WORKERS = 6
 def build_model(static):
     index, shape = grid_index(static.elements, static.ref_coords)
     pitch, lead = tile_pitch(index, static.elements, static.elem_tile)
-    model = GridCNN(6, 51, static.N, shape, pitch, lead, DIMS, BLOCKS)
+    model = GridCNN(6, 51, static.N, shape, pitch, lead, DIMS, STRIDES, BLOCKS)
     model.set_grid(index)
     return model
 

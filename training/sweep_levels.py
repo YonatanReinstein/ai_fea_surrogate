@@ -1,0 +1,27 @@
+"""Train and evaluate one level layout of the grid CNN: python -m training.sweep_levels NAME
+
+Everything but the strides and channels is training/train_dsig.py. Trains into
+training/runs/NAME, then scores its last epoch on every validation design."""
+import sys
+
+from training import train_dsig as T
+
+LAYOUTS = {                                     # strides, channels per level (finest first)
+    "base":     ((3, 3, 2, 2),    (64, 128, 192, 192, 192)),
+    # downsampling schedule
+    "s9_2_2":   ((9, 2, 2),       (64, 192, 192, 192)),
+    "s3_3_3":   ((3, 3, 3),       (64, 128, 192, 192)),
+    "s3_3_222": ((3, 3, 2, 2, 2), (64, 128, 192, 192, 192, 192)),
+    # channels
+    "c_128":    ((3, 3, 2, 2),    (64, 128, 128, 128, 128)),
+    "c_384":    ((3, 3, 2, 2),    (64, 128, 384, 384, 384)),
+    "c_grow":   ((3, 3, 2, 2),    (64, 128, 256, 384, 512)),
+    "c_mid256": ((3, 3, 2, 2),    (64, 256, 256, 256, 256)),
+}
+
+if __name__ == "__main__":
+    T.STRIDES, T.DIMS = LAYOUTS[sys.argv[1]]
+    run = f"training/runs/{sys.argv[1]}"
+    T.main(run)
+    from training.eval_dsig import evaluate
+    evaluate(run)
