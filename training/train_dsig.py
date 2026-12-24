@@ -407,7 +407,6 @@ def main(run_dir):
         v = validate(model, vloader, bt, ctrl)
         print(f"[val] epoch {epoch} step {step} ({time.time() - t_v:.0f} s):\n" + fmt_val(v), flush=True)
         log.write(json.dumps({"step": step, "epoch": epoch, "val": v}) + "\n"); log.flush()
-        save(f"epoch_{epoch:03d}.pt", epoch + 1, v)
         if v["combo/cos_median"] > best:
             best = v["combo/cos_median"]
             save("best.pt", epoch + 1, v)
