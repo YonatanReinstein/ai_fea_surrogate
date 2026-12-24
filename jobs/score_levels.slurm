@@ -1,0 +1,22 @@
+#!/bin/bash
+#SBATCH --job-name=score_levels
+#SBATCH --output=logs/%x_%j.log
+#SBATCH --error=logs/%x_%j.log
+#SBATCH --cpus-per-task=10
+#SBATCH --mem=128G
+#SBATCH --time=04:00:00
+#SBATCH --partition=newton
+#SBATCH --account=cslab
+#SBATCH --gres=gpu:1
+#
+# Scores trained layouts on every validation design.
+#   sbatch jobs/score_levels.slurm NAME ...
+
+cd "$SLURM_SUBMIT_DIR"
+source env/bin/activate
+export OMP_NUM_THREADS=2
+export MKL_NUM_THREADS=2
+export PYTHONUNBUFFERED=1
+ulimit -n 65536
+
+python -m training.score_levels "$@"

@@ -10,5 +10,5 @@ from training.eval_dsig import evaluate
 from training.sweep_levels import LAYOUTS
 
 for name in sys.argv[1:]:
-    T.STRIDES, T.DIMS = LAYOUTS[name.removesuffix("_30k")]
+    T.STRIDES, T.DIMS = LAYOUTS[name.removesuffix("_30k").removesuffix("_full")]
     evaluate(f"training/runs/{name}")
