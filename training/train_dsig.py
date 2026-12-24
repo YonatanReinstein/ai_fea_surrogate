@@ -47,7 +47,8 @@ DATA = "data/cross4_11x11/cross4_seed42"        # compact/ (training copy, split
 MATERIAL = "data/cross4_11x11/CAD_model/material_properties.json"
 SEED = 0
 
-DIMS = (64, 128, 192, 192, 192)                 # channels per level, finest first
+DIMS = (96, 384, 384, 384, 384)                 # channels per level, finest first
+STRIDES = (3, 3, 2, 2)                          # between the levels; the first ones multiply to a tile (9 cells)
 BLOCKS = 2                                      # residual convs per level and side
 
 EPOCHS, EPOCH_STEPS = 30, 3000
@@ -64,7 +65,7 @@ WORKERS = 6
 def build_model(static):
     index, shape = grid_index(static.elements, static.ref_coords)
     pitch, lead = tile_pitch(index, static.elements, static.elem_tile)
-    model = GridCNN(6, 51, static.N, shape, pitch, lead, DIMS, BLOCKS)
+    model = GridCNN(6, 51, static.N, shape, pitch, lead, DIMS, STRIDES, BLOCKS)
     model.set_grid(index)
     return model
 
@@ -310,6 +311,11 @@ def git_commit():
     return git("rev-parse", "HEAD") + ("+uncommitted" if git("status", "--porcelain", "-uno", "--", "*.py") else "")
 
 
+def halve_lr(epoch, loss, best):
+    """When the epoch loss stops improving."""
+    return loss > best * 0.995
+
+
 def main(run_dir):
     os.makedirs(run_dir, exist_ok=True)
     commit = git_commit()
@@ -324,6 +330,7 @@ def main(run_dir):
     print(f"[data] {len(split['train'])} train / {len(split['val'])} val designs, validating on {VAL_DESIGNS}", flush=True)
 
     model = build_model(static).to(dev)
+    torch.manual_seed(SEED)                     # the same batches whatever the model's size
     print(f"[model] {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M parameters; levels {model.shapes}, "
           f"one point per tile at level {model.tile_level}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
@@ -390,9 +397,9 @@ def main(run_dir):
                 log.write(json.dumps({"step": step, "epoch": epoch, **dict(zip(("loss", "value", "sob", "r", "gnorm"), m.tolist())),
                                       "gmax": gmax, "lr": lr}) + "\n"); log.flush()
                 t_log, run = time.time(), []
-        if ep_loss > prev_epoch_loss * 0.995:
+        if halve_lr(epoch, ep_loss, prev_epoch_loss):
             lr_scale *= 0.5
-            print(f"[lr] epoch loss {ep_loss:.4f} did not improve on {prev_epoch_loss:.4f}: lr x0.5", flush=True)
+            print(f"[lr] epoch loss {ep_loss:.4f}, best before {prev_epoch_loss:.4f}: lr x0.5", flush=True)
         lr_scale *= 0.99
         prev_epoch_loss = min(prev_epoch_loss, ep_loss)
         print(f"[epoch] {epoch} done: loss {ep_loss:.4f}, {(time.time() - t_ep) / 60:.1f} min", flush=True)

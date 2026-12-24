@@ -7,11 +7,12 @@ take their statistics over solid points only, so a hole acts like the padding
 outside the mesh. No per-node embedding and no edges.
 
 The levels follow the tiling. A tile is `pitch` cells wide (cross4: 9 = 3 hole, 3
-arm, 3 hole), and the strides down to the tile level are the prime factors of the
-pitch (3, 3), so every tile is sampled at the same places. The last of them reads
-exactly one tile's own points, borders included: one point per tile. Below that the
-tile grid is halved. Upsampling interpolates between the positions the strided
-convs really sample."""
+arm, 3 hole), and the first strides must multiply to exactly the pitch (3, 3 or 9), so
+every tile is sampled at the same places. The last of them reads exactly one tile's own
+points, borders included: one point per tile. The strides after it coarsen the tile
+grid. Upsampling interpolates between the positions the strided convs really sample."""
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -52,16 +53,6 @@ class _Res(nn.Module):
         return x + self.conv(F.gelu(self.norm(x, mask))) * mask
 
 
-def _factors(n):
-    f, p = [], 2
-    while n > 1:
-        while n % p == 0:
-            f.append(p)
-            n //= p
-        p += 1
-    return f
-
-
 def _interp(n, m, stride, first):
     """(n, m) linear interpolation from m coarse points at fine positions first + stride * i."""
     x = ((torch.arange(n, dtype=torch.float32) - first) / stride).clamp(0, m - 1)
@@ -75,30 +66,32 @@ def _interp(n, m, stride, first):
 
 class GridCNN(nn.Module):
     """x (B, N, node_in_dim) -> (B, N, node_out_dim). dims: channels per level,
-    finest first. pitch: cells per tile in the plane; lead: empty points put before
+    finest first; strides: in-plane stride between consecutive levels (the thickness axis
+    goes 2 points -> 1 at the first). pitch: cells per tile in the plane; lead: empty points put before
     each axis so that tiles start at multiples of the pitch (structured_grid.tile_pitch)."""
 
-    def __init__(self, node_in_dim, node_out_dim, num_nodes, grid_shape, pitch, lead, dims, blocks):
+    def __init__(self, node_in_dim, node_out_dim, num_nodes, grid_shape, pitch, lead, dims, strides, blocks):
         super().__init__()
         self.lead = tuple(lead)
         self.grid_shape = tuple(n + a for n, a in zip(grid_shape, self.lead))
         assert all((n - 1) % pitch == 0 for n in self.grid_shape[1:]), "the grid is not a whole number of tiles"
-        to_tile = _factors(pitch)
         L = len(dims)
-        assert L > len(to_tile), "too few levels to reach one point per tile"
-        self.tile_level = len(to_tile)
+        assert len(strides) == L - 1, "one stride between each two levels"
+        cells = [math.prod(strides[:l]) for l in range(L)]                       # cells between points of a level
+        assert pitch in cells, "no level has one point per tile"
+        self.tile_level = cells.index(pitch)
         shapes, downs = [self.grid_shape], []
-        for l in range(L - 1):
+        for l, s in enumerate(strides):
             spec = []
             for a, d in enumerate(shapes[-1]):
                 if d == 1:
                     spec.append((1, 1, 0))
-                elif a == 0 or l >= len(to_tile):
+                elif a == 0:
                     spec.append((3, 2, 1))                                   # (kernel, stride, padding)
-                elif l == len(to_tile) - 1:
-                    spec.append((to_tile[l] + 1, to_tile[l], 0))             # one tile, both borders
+                elif l == self.tile_level - 1:
+                    spec.append((s + 1, s, 0))                               # one tile, both borders
                 else:
-                    spec.append((2 * (to_tile[l] // 2) + 1, to_tile[l], to_tile[l] // 2))
+                    spec.append((2 * (s // 2) + 1, s, s // 2))
             new = tuple((d + 2 * p - k) // s + 1 for d, (k, s, p) in zip(shapes[-1], spec))
             for a, (k, s, p) in enumerate(spec):
                 self.register_buffer(f"up{l}_{a}", _interp(shapes[-1][a], new[a], s, (k - 1) / 2 - p), persistent=False)
