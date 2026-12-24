@@ -38,7 +38,6 @@ optimization/screenshots_backup_*/
 optimization/screenshots_ccx*/
 optimization/screenshots_gnn_backup_*/
 optimization/*.pptx
-training/runs/
 training/*.png
 training/*.html
 
