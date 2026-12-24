@@ -317,8 +317,6 @@ def main(run_dir):
     rng = random.Random(SEED)
     torch.manual_seed(SEED)
     dev = torch.device("cuda")
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
 
     static = DsigStatic(f"{DATA}/compact")
     split = json.load(open(f"{DATA}/compact/split.json"))
