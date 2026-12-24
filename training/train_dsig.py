@@ -47,7 +47,7 @@ DATA = "data/cross4_11x11/cross4_seed42"        # compact/ (training copy, split
 MATERIAL = "data/cross4_11x11/CAD_model/material_properties.json"
 SEED = 0
 
-DIMS = (64, 128, 192, 192, 192)                 # channels per level, finest first
+DIMS = (96, 384, 384, 384, 384)                 # channels per level, finest first
 STRIDES = (3, 3, 2, 2)                          # between the levels; the first ones multiply to a tile (9 cells)
 BLOCKS = 2                                      # residual convs per level and side
 
