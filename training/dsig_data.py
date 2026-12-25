@@ -28,6 +28,7 @@ class DsigStatic:
     def __init__(self, root, NX=11, NY=11, length=11.0, height=11.0):
         m = np.load(os.path.join(root, "mesh.npz"))
         self.root = root
+        self.vf_root = os.path.join(root, "vf")                      # self-balanced fields, all designs
         self.cfg = json.load(open(os.path.join(root, "config.json")))
         self.elements = m["elements"].astype(np.int64)
         self.elem_tile = m["elem_tile"].astype(np.int64)             # IRIT index ix + NX*iy
@@ -80,10 +81,11 @@ def available_designs(root):
 
 class DesignDataset(torch.utils.data.Dataset):
     """One item = one design with every load row (dict of tensors):
-        id; t (K,); coords (N,3) m; load_w (C,N); S (C,N,6) MPa; U (C,N,3) mm;
+        id; t (K,); coords (N,3) m; load_w (C,N); S (C,N,6) MPa; U (C,N,3) mm; F (C,N,3) N;
         Dt_node (nnz,), Dt_tile (nnz,), Dt_v (nnz,3): the sparse dX/dt;
+        vf_e0 (n,K,6), vf_v (n,N,3): its self-balanced stress fields (utils/virtual_fields.py);
         ks (C,), dks (C,K), dS (C,K,N,6) float16."""
-    keys = ("t", "coords", "S", "U", "Dt_node", "Dt_tile", "Dt_v", "ks", "dks", "dS")
+    keys = ("t", "coords", "S", "U", "F", "Dt_node", "Dt_tile", "Dt_v", "ks", "dks", "dS")
 
     def __init__(self, static, ids):
         self.static, self.ids = static, list(ids)
@@ -94,6 +96,8 @@ class DesignDataset(torch.utils.data.Dataset):
     def __getitem__(self, i):
         with np.load(design_path(self.static.root, self.ids[i])) as z:            # only these members are read
             out = {k: torch.as_tensor(z[k]) for k in self.keys}
+        with np.load(os.path.join(self.static.vf_root, f"{self.ids[i]:05d}.npz")) as z:
+            out.update(vf_e0=torch.as_tensor(z["e0"]), vf_v=torch.as_tensor(z["v"]))
         X = out["coords"].numpy().astype(np.float64)
         out.update(id=self.ids[i], t=out["t"].float(), Dt_node=out["Dt_node"].long(), Dt_tile=out["Dt_tile"].long(),
                    load_w=torch.as_tensor(np.stack([self.static.load_weights(X, r) for r in self.static.rows]),
@@ -104,4 +108,4 @@ class DesignDataset(torch.utils.data.Dataset):
 class CompactDataset(DesignDataset):
     """Training copies (the builder's --compact_dir): instead of dS its products dSv (C,m,N,6)
     with the m directions V (m,K)."""
-    keys = ("t", "coords", "S", "U", "Dt_node", "Dt_tile", "Dt_v", "V", "dSv")
+    keys = ("t", "coords", "S", "U", "F", "Dt_node", "Dt_tile", "Dt_v", "V", "dSv")

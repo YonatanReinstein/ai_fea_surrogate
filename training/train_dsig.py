@@ -20,11 +20,18 @@ Loss per case, stress in units of its standard deviation:
     value    MSE of the nodal stress + MSE of the integration-point stress + MSE of u
     Sobolev  for SOB_DIRS random directions v over the tiles, the relative error r of
              the model's dS/dt . v against the label, saturated as r / (1 + r/2)
-Learning rate: linear warmup, x0.99 per epoch, x0.5 when the epoch loss stops improving.
+    physics  the two conditions that make a stress field the solution, both linear in the
+             integration-point stress and 0 on the labels, saturated the same way and
+             ramped in over PHYS_RAMP steps:
+             equilibrium    |sum_e B^T sigma detJ - F| relative to the force flow
+             compatibility  the work of sigma on self-balanced stress fields
+                            (utils/virtual_fields.py), VF_PER_CASE random ones per case
+Learning rate: linear warmup, x0.99 per epoch, x0.5 when the epoch's value + Sobolev loss
+stops improving (without physics, whose weight changes during the ramp).
 
 Validation every epoch on VAL_DESIGNS designs, single loads and load combinations: von
-Mises and KS relative errors, and dKS/dt against the exact label next to a constant-
-direction control. training/eval_dsig.py runs it on every validation design.
+Mises and KS relative errors, both physics residuals, and dKS/dt against the exact label
+next to a constant-direction control. training/eval_dsig.py runs it on every validation design.
 """
 import copy
 import json
@@ -38,6 +45,7 @@ import numpy as np
 import torch
 
 from training.dsig_data import (DsigStatic, DesignDataset, CompactDataset, available_designs, design_path, von_mises)
+from utils import virtual_fields as vf
 from utils.fe_ops import FEOps
 from utils.grid_cnn import GridCNN
 from utils.structured_grid import grid_index, tile_pitch
@@ -56,6 +64,9 @@ BATCH, POOL = 4, 16                             # cases per step, each from anot
 LR, WEIGHT_DECAY, WARMUP_STEPS = 5e-4, 1e-4, 500
 SOB_DIRS = 2
 SOB_NODE_POWER = 0.6                            # see rel_err
+EQ_WEIGHT, COMPAT_WEIGHT = 0.5, 0.5
+PHYS_RAMP = 10000                               # steps until the physics weights are reached
+VF_PER_CASE = 8                                 # of the 32 stored per design
 
 KS_RHO = 0.25                                   # per MPa
 VAL_DESIGNS, VAL_COMBOS = 60, 4
@@ -94,6 +105,7 @@ class Batcher:
         assert len(np.unique(slot)) == slot.size, "two elements share a node-octant slot"
         k_of_p = [int(np.argmin(((_CORNER - np.sign(g)) ** 2).sum(1))) for g in _GP]   # Gauss point -> nearest corner
         self.gidx = torch.as_tensor(slot[:, k_of_p], device=dev)
+        self.elem_tile = torch.as_tensor(static.elem_tile, device=dev)
 
     def geom(self, X0, t0, t, Dt):
         """Node coordinates X(t) (B,N,3): X0 moved along the stored dX/dt, linear in t around
@@ -121,6 +133,23 @@ class Batcher:
         with torch.no_grad():
             return self.ops.gauss_stress(X, U / 1e3)[0] / 1e6
 
+    def eq_rel(self, X, sig, F):
+        """(B,) equilibrium residual |sum_e B^T sig detJ - F| / (|force flow| + |F|); sig MPa, F N."""
+        r, flow = self.ops.residual_flow_sig(X, sig * 1e6, F)
+        return r.flatten(1).norm(dim=1) / (flow.detach().norm(dim=1) + F.flatten(1).norm(dim=1))
+
+    def compat_rel(self, X, sig, ref, v, e0):
+        """(B,) compatibility residual of sig (B,M,8,6): rms work on the self-balanced unit fields
+        (v (B,n,N,3), e0 (B,n,K,6)) over the energy norm of the label ref, x sqrt(60): about 60
+        tile-level modes share a typical error, so 0.1 is ~10% of the stress being incompatible."""
+        out = []
+        for b in range(len(sig)):
+            with torch.no_grad():
+                geo = self.ops._elements(X[b])
+                T = vf.tau(self.ops, X[b], v[b], e0[b], self.elem_tile, geo)
+            out.append(60 ** 0.5 * vf.compat_rel(self.ops, geo, sig[b] * 1e6, T, ref[b] * 1e6))
+        return torch.stack(out)
+
     def ks(self, S, rho):
         """KS (rho per MPa) of von Mises over non-pad nodes; S (...,N,6) MPa."""
         vm = von_mises(S)
@@ -135,6 +164,11 @@ def directional(S, t, dirs):
     u = torch.zeros_like(S, requires_grad=True)
     g = torch.autograd.grad(S, t, u, create_graph=True)[0]
     return [torch.autograd.grad(g, u, v, create_graph=True)[0] for v in dirs]
+
+
+def saturate(r):
+    """Mean of relative errors r, each levelling off at 2."""
+    return (r / (1 + r / 2)).mean()
 
 
 def rel_l2(p, q):
@@ -168,6 +202,7 @@ def training_batches(loader, C, rng):
     """Endless batches of BATCH (design, load row) cases. A pool of POOL designs is kept; each
     step takes an unused row of BATCH different ones, and a design leaves the pool once all
     its C rows are used, so a pass over the data sees every case once."""
+    vf_rng = random.Random(SEED)                # apart from rng: the cases do not depend on VF_PER_CASE
     while True:
         it, pool = iter(loader), []                                             # pool: [design, unused rows]
         while True:
@@ -179,8 +214,10 @@ def training_batches(loader, C, rng):
                 break
             cases = [(pool[k][0], pool[k][1].pop()) for k in rng.sample(range(len(pool)), min(BATCH, len(pool)))]
             pool = [e for e in pool if e[1]]
+            fields = [vf_rng.sample(range(len(d["vf_v"])), VF_PER_CASE) for d, c in cases]
             yield {"t": torch.stack([d["t"] for d, c in cases]), "X0": torch.stack([d["coords"] for d, c in cases]),
-                   **{k: torch.stack([d[k][c] for d, c in cases]) for k in ("load_w", "S", "U")},
+                   **{k: torch.stack([d[k][c] for d, c in cases]) for k in ("load_w", "S", "U", "F")},
+                   **{k: torch.stack([d[k][f] for (d, c), f in zip(cases, fields)]) for k in ("vf_v", "vf_e0")},
                    "dSv": [d["dSv"][c] for d, c in cases], "V": [d["V"] for d, c in cases],
                    "Dt": [(d["Dt_node"], d["Dt_tile"], d["Dt_v"]) for d, c in cases]}
 
@@ -263,7 +300,9 @@ def validate(model, loader, bt, ctrl):
         ks_p = bt.ks(S_p, KS_RHO)
         g_p = torch.autograd.grad(ks_p.sum(), t, retain_graph=True)[0]           # (C,K)
         compare("single", S_p.detach(), S_t, ks_p.detach(), d["ks"], g_p, d["dks"], ctrl)
-        add("single", u_rel=rel_l2(u.detach(), d["U"]))
+        X0, sig = d["coords"].expand(C, -1, -1), sig.detach()
+        add("single", u_rel=rel_l2(u.detach(), d["U"]), eq_rel=bt.eq_rel(X0, sig, d["F"]),
+            compat_rel=bt.compat_rel(X0, sig, bt.gauss_label(X0, d["U"]), *(d[k].expand(C, -1, -1, -1) for k in ("vf_v", "vf_e0"))))
         gen = torch.Generator(device=dev).manual_seed(int(d["id"]))
         dirs = [torch.randn(C, bt.s.K, device=dev, generator=gen) for _ in range(SOB_DIRS)]
         for v, Jv in zip(dirs, directional(S_p, t, dirs)):
@@ -301,7 +340,8 @@ def fmt_val(v):
             f"  {part:6s} n={g('n')}: control cos {g('ctrl_cos_median'):+.3f} wrong-mass {g('ctrl_mass'):.1%} "
             f"sign {g('ctrl_sign'):.1%} | model cos {g('cos_median'):+.3f} wrong-mass {g('mass'):.1%} sign {g('sign'):.1%} "
             f"| KS rel {g('ks_rel_median'):.4f} (p90 {g('ks_rel_p90'):.4f}) vm rel {g('vm_rel_median'):.4f}"
-            + (f" dS-dir rel {g('dS_rel_median'):.4f} (p90 {g('dS_rel_p90'):.4f}) u rel {g('u_rel_median'):.4f}"
+            + (f" dS-dir rel {g('dS_rel_median'):.4f} (p90 {g('dS_rel_p90'):.4f}) u rel {g('u_rel_median'):.4f} "
+               f"equilibrium rel {g('eq_rel_median'):.4f} compatibility rel {g('compat_rel_median'):.4f}"
                if part == "single" else ""))
     return "\n".join(lines)
 
@@ -369,32 +409,37 @@ def main(run_dir):
             lr = LR * lr_scale * min(1.0, (step + 1) / WARMUP_STEPS)
             for g in opt.param_groups:
                 g["lr"] = lr
-            t0, X0, load_w, S_t, U = (b[k].to(dev, non_blocking=True) for k in ("t", "X0", "load_w", "S", "U"))
+            t0, X0, load_w, S_t, U, F, vf_v, vf_e0 = (b[k].to(dev, non_blocking=True) for k in
+                                                      ("t", "X0", "load_w", "S", "U", "F", "vf_v", "vf_e0"))
             t = t0.clone().requires_grad_(True)
             X = bt.geom(X0, t0, t, [tuple(a.to(dev) for a in D) for D in b["Dt"]])
             sig, u = bt.forward(model, t, load_w, X)
             S = bt.ops.nodal_from_gauss(sig)
             # both stress terms: recovery to the nodes amplifies differences between integration
             # points ~2.5x, so integration-point supervision alone clips the peaks
-            value = ((((S - S_t) / s_std) ** 2).mean() + (((sig - bt.gauss_label(X0, U)) / s_std) ** 2).mean()
+            sig_t = bt.gauss_label(X0, U)
+            value = ((((S - S_t) / s_std) ** 2).mean() + (((sig - sig_t) / s_std) ** 2).mean()
                      + (((u - U) / u_std) ** 2).mean())
             dirs, labels = zip(*label_directions(b["dSv"], b["V"], SOB_DIRS, dev))
             r = torch.stack([rel_err(Jv, Jt, SOB_NODE_POWER) for Jv, Jt in zip(directional(S, t, dirs), labels)])
-            sob = (r / (1 + r / 2)).mean()
-            loss = value + sob
+            sob = saturate(r)
+            r_eq, r_co = bt.eq_rel(X0, sig, F), bt.compat_rel(X0, sig, sig_t, vf_v, vf_e0)
+            phys = min(1.0, (step + 1) / PHYS_RAMP) * (EQ_WEIGHT * saturate(r_eq) + COMPAT_WEIGHT * saturate(r_co))
+            loss = value + sob + phys
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             step += 1
-            run.append([float(x) for x in (loss, value, sob, r.mean(), gnorm)])
+            run.append([float(x) for x in (value + sob, value, sob, r.mean(), gnorm, phys, r_eq.mean(), r_co.mean())])
             ep_loss += run[-1][0] / EPOCH_STEPS
             if step % 100 == 0:
                 m, gmax, rate = np.mean(run, axis=0), max(x[4] for x in run), len(run) / (time.time() - t_log)
                 print(f"[train] epoch {epoch} step {step} loss {m[0]:.4f} (value {m[1]:.4f}, sob {m[2]:.4f}, dS-dir rel {m[3]:.3f}) "
+                      f"+ physics {m[5]:.4f} (equilibrium {m[6]:.4f}, compatibility {m[7]:.4f}) "
                       f"lr {lr:.2e} grad {m[4]:.2f} (max {gmax:.1f}) {rate:.2f} steps/s "
                       f"mem {torch.cuda.max_memory_allocated() / 1e9:.1f} GB", flush=True)
-                log.write(json.dumps({"step": step, "epoch": epoch, **dict(zip(("loss", "value", "sob", "r", "gnorm"), m.tolist())),
+                log.write(json.dumps({"step": step, "epoch": epoch, **dict(zip(("loss", "value", "sob", "r", "gnorm", "phys", "eq", "compat"), m.tolist())),
                                       "gmax": gmax, "lr": lr}) + "\n"); log.flush()
                 t_log, run = time.time(), []
         if halve_lr(epoch, ep_loss, prev_epoch_loss):
